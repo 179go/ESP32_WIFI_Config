@@ -9,6 +9,7 @@
 #include "esp_http_server.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "uart_bus.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -157,6 +158,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 
 void app_main(void)
 {
+    /* 业务串口 UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显,
+     * 独立模块,失败即中止启动,避免带病运行 */
+    ESP_ERROR_CHECK(uart_bus_init());
+
     esp_err_t e=nvs_flash_init();
     if(e==ESP_ERR_NVS_NO_FREE_PAGES||e==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());ESP_ERROR_CHECK(nvs_flash_init());}else ESP_ERROR_CHECK(e);
     wifi_events=xEventGroupCreate();
@@ -189,4 +194,12 @@ void app_main(void)
         nvs_close(h);
     }
     ESP_LOGI(TAG,"Connect to ESP32S3-Setup and open http://192.168.4.1");
+
+    /* 业务信息横幅:纯内容展示,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
+     * console 当前双通道输出(USB1=UART0, USB2=USB-Serial-JTAG),两边均可见 */
+    printf("\n========================================\n"
+           " ESP32-S3 Wi-Fi Setup Portal\n"
+           " AP : ESP32S3-Setup (http://192.168.4.1)\n"
+           " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200 (J1 Pin3/Pin4)\n"
+           "========================================\n\n");
 }
