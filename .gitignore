@@ -1,0 +1,16 @@
+# ESP-IDF generated output
+build/
+managed_components/
+dist/
+
+# Local configuration and IDE state
+sdkconfig.old
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python caches
+__pycache__/
+.pytest_cache/
+*.py[cod]
