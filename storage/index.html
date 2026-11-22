@@ -1,11 +1,453 @@
-<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>设备配网</title>
-<style>body{font:16px system-ui;max-width:480px;margin:8vh auto;padding:24px;color:#182230}input,button,select{box-sizing:border-box;width:100%;padding:12px;margin:8px 0 16px;border:1px solid #ccd3dd;border-radius:8px}button{background:#1769e0;color:white;border:0}#msg{min-height:1.5em}.net{padding:12px;border:1px solid #ddd;border-radius:8px;margin:8px 0;cursor:pointer}.net:hover{background:#f1f6ff}.small{color:#667085;font-size:14px}</style></head>
-<body><h2>设备联网设置</h2><p class="small">选择信号较强的 Wi-Fi 网络。加锁表示需要密码。</p><button id="refresh" type="button">扫描附近 Wi-Fi</button><div id="list">正在扫描…</div><form id="form"><label>Wi-Fi 名称<input id="ssid" maxlength="32" required></label><label>Wi-Fi 密码<input id="password" maxlength="64" type="password"></label><button>连接并保存</button></form><p id="msg"></p>
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  ESP32-S3 配网页面 (storage/index.html)
+  ============================================================================
+  运行环境:ESP32 SPIFFS,经 http://192.168.4.1/ 访问。
+  技术约束:无任何外部依赖(纯 HTML/CSS/JS),因为配网时手机没有外网,
+           所有资源必须随固件烧入 SPIFFS。
+
+  交互设计(对应后端接口):
+    - 页面加载/每 2.5 秒轮询 GET /status:
+        刷新连接状态、当前 WiFi、IP、失败原因、历史列表;
+    - 点击"扫描 WiFi"才调用 GET /scan(列表默认隐藏,按需显示);
+        扫描期间按钮禁用,后端亦拒绝并发(503),双保险不卡死;
+    - 点击扫描结果:SSID 自动填入输入框,等待输密码;
+    - 点击历史条目:POST /connect saved=1,用设备保存的密码一键重连;
+        连接期间所有按钮禁用,重复点击被前后端双层拦截;
+    - 密码输入框支持"眼睛"按钮切换明文/密文;
+    - 连接失败(密码错误/找不到 WiFi/超时):错误横幅展示后端原因。
+  ============================================================================
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32-S3 WiFi 配网</title>
+<style>
+  /* ============ 全局 ============ */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #1a2a6c 0%, #2a5298 45%, #0f9b8e 100%);
+    min-height: 100vh;
+    display: flex; justify-content: center; align-items: flex-start;
+    padding: 20px 12px 40px;
+    color: #233;
+  }
+  .wrap { width: 100%; max-width: 480px; }
+
+  /* ============ 卡片 ============ */
+  .card {
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.25);
+    padding: 20px 18px; margin-bottom: 14px;
+  }
+  h1 { font-size: 22px; text-align: center; margin-bottom: 4px; }
+  .sub { text-align: center; color: #889; font-size: 13px; margin-bottom: 12px; }
+
+  /* ============ 状态区 ============ */
+  .status { display: flex; align-items: center; gap: 10px; }
+  .dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: #bbb; flex: none;
+  }
+  .dot.on  { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+  .dot.busy{ background: #f59e0b; animation: blink 1s infinite; }
+  .dot.err { background: #ef4444; }
+  @keyframes blink { 50% { opacity: .35; } }
+  .stxt { flex: 1; line-height: 1.5; }
+  .stxt .main { font-size: 15px; font-weight: 600; }
+  .stxt .sub2 { font-size: 12px; color: #778; word-break: break-all; }
+
+  /* 错误横幅 */
+  .banner {
+    display: none; margin-top: 10px; padding: 9px 12px;
+    background: #fef2f2; border: 1px solid #fca5a5; color: #b91c1c;
+    border-radius: 10px; font-size: 13px; line-height: 1.5;
+  }
+  .banner.show { display: block; }
+
+  /* ============ 输入区 ============ */
+  label { display: block; font-size: 13px; color: #556; margin: 12px 0 4px; }
+  .row { display: flex; gap: 8px; }
+  input[type=text], input[type=password] {
+    flex: 1; padding: 10px 12px; font-size: 15px;
+    border: 1px solid #ccd; border-radius: 10px; outline: none;
+    background: #f8f9fc;
+  }
+  input:focus { border-color: #2a5298; background: #fff; }
+
+  /* 密码显隐按钮 */
+  .eye {
+    width: 44px; border: 1px solid #ccd; border-radius: 10px;
+    background: #f8f9fc; font-size: 17px; cursor: pointer;
+  }
+  .eye:active { background: #e8eaf2; }
+
+  /* 通用按钮 */
+  .btn {
+    display: block; width: 100%; margin-top: 14px;
+    padding: 12px; font-size: 15px; font-weight: 600;
+    color: #fff; background: #2a5298;
+    border: none; border-radius: 12px; cursor: pointer;
+  }
+  .btn:active { transform: scale(.98); }
+  .btn:disabled { background: #aab4c8; cursor: not-allowed; }
+  .btn.ghost {
+    background: #fff; color: #2a5298; border: 1.5px solid #2a5298;
+    margin-top: 8px;
+  }
+
+  /* ============ 列表(扫描结果/历史) ============ */
+  .lst { margin-top: 10px; display: none; }
+  .lst.show { display: block; }
+  .item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 12px; border-bottom: 1px solid #eef;
+    cursor: pointer; border-radius: 8px;
+  }
+  .item:hover { background: #f4f7ff; }
+  .item .nm { flex: 1; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .sig { font-size: 12px; color: #99a; flex: none; }
+  .item .x {
+    flex: none; width: 26px; height: 26px; line-height: 24px;
+    text-align: center; color: #c33; border: 1px solid #f0c4c4;
+    border-radius: 50%; font-size: 14px; cursor: pointer; background: #fff;
+  }
+  .item .x:hover { background: #fef2f2; }
+
+  /* 信号图标(按 RSSI 三档) */
+  .bars { display: inline-block; width: 14px; height: 14px; flex: none; }
+  .bars.good  { color:#22a55e; }
+  .bars.mid   { color:#d9a520; }
+  .bars.weak  { color:#d96b3d; }
+
+  .hint { font-size: 12px; color: #99a; margin-top: 6px; text-align: center; }
+  .spin {
+    display: inline-block; width: 14px; height: 14px; flex: none;
+    border: 2px solid #ccc; border-top-color: #2a5298;
+    border-radius: 50%; animation: rot .8s linear infinite;
+  }
+  @keyframes rot { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- ================= 状态卡片 ================= -->
+  <div class="card">
+    <h1>ESP32-S3 配网</h1>
+    <div class="sub">热点:ESP32S3-Setup · http://192.168.4.1</div>
+
+    <div class="status">
+      <div class="dot" id="dot"></div>
+      <div class="stxt">
+        <div class="main" id="stMain">加载中…</div>
+        <div class="sub2" id="stSub"></div>
+      </div>
+    </div>
+    <div class="banner" id="banner"></div>
+  </div>
+
+  <!-- ================= 历史 WiFi 卡片(需求3) ================= -->
+  <div class="card" id="savedCard" style="display:none">
+    <div style="font-size:14px;font-weight:600">保存过的 WiFi <span style="color:#99a;font-weight:400;font-size:12px">(点击一键重连)</span></div>
+    <div id="savedList"></div>
+  </div>
+
+  <!-- ================= 连接卡片 ================= -->
+  <div class="card">
+    <div style="font-size:14px;font-weight:600;margin-bottom:2px">连接新 WiFi</div>
+
+    <label for="ssid">WiFi 名称</label>
+    <input type="text" id="ssid" maxlength="32" placeholder="点击下方扫描结果可自动填入">
+
+    <label for="pass">WiFi 密码</label>
+    <div class="row">
+      <input type="password" id="pass" maxlength="64" placeholder="开放网络可留空">
+      <button class="eye" id="eyeBtn" type="button" title="显示/隐藏密码">👁</button>
+    </div>
+
+    <button class="btn" id="connectBtn">连接</button>
+    <button class="btn ghost" id="scanBtn">扫描周边 WiFi</button>
+
+    <!-- 扫描结果列表(需求2:默认隐藏,点击扫描才显示) -->
+    <div class="lst" id="scanWrap">
+      <div id="scanList"></div>
+      <div class="hint">点击名称自动填入上方输入框</div>
+    </div>
+  </div>
+
+</div>
+
 <script>
-const list=document.querySelector('#list'),msg=document.querySelector('#msg');
-async function scan(){list.textContent='正在扫描…';try{const r=await fetch('/scan');if(!r.ok)throw Error();const d=await r.json();list.replaceChildren();if(!d.networks.length){list.textContent='没有发现 Wi-Fi，请手动输入网络名称';return}for(const n of d.networks){const el=document.createElement('div');el.className='net';const bars=n.rssi>=-55?'●●●':n.rssi>=-67?'●●○':n.rssi>=-80?'●○○':'○○○';el.textContent=`${n.ssid||'(隐藏网络)'}　${bars}　${n.rssi} dBm　${n.secure?'🔒':'开放'}`;el.onclick=()=>{document.querySelector('#ssid').value=n.ssid;document.querySelector('#password').focus()};list.append(el)}}catch(_){list.textContent='扫描失败，请重试或手动输入'}}
-document.querySelector('#refresh').onclick=scan;
-document.querySelector('#form').onsubmit=async e=>{e.preventDefault();msg.textContent='正在连接…';try{const body=new URLSearchParams({ssid:document.querySelector('#ssid').value,password:document.querySelector('#password').value});const r=await fetch('/connect',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});msg.textContent=(await r.json()).message;const timer=setInterval(async()=>{try{const s=await(await fetch('/status')).json();if(s.connected){clearInterval(timer);msg.textContent='连接成功，设备已联网'}else if(s.failed){clearInterval(timer);msg.textContent='连接失败，请检查密码或选择其他网络'}}catch(_){}},1500)}catch(_){msg.textContent='请求失败，请确认仍连接设备热点'}};
-scan();
-</script></body></html>
+"use strict";
+/* ==================== 工具函数 ==================== */
+
+/* 快捷取元素 */
+var $ = function(id){ return document.getElementById(id); };
+
+/* 封装 fetch:POST 表单 / GET JSON 统一出口 */
+function api(url, body) {
+  var opt = {};
+  if (body !== undefined) {
+    opt.method = "POST";
+    opt.headers = {"Content-Type": "application/x-www-form-urlencoded"};
+    opt.body = body;           /* 形如 "ssid=xx&password=yy" */
+  }
+  return fetch(url, opt).then(function(resp){
+    return resp.json();        /* 后端所有接口都返回 JSON */
+  });
+}
+
+/* 顶部错误横幅 */
+function showBanner(msg) {
+  var b = $("banner");
+  b.textContent = msg;
+  b.className = "banner show";
+}
+function hideBanner() {
+  $("banner").className = "banner";
+}
+
+/* 状态点样式 */
+function setDot(cls) { $("dot").className = "dot " + cls; }
+
+/* 信号强度图标:RSSI 分三档 */
+function sigHtml(rssi) {
+  var lv = rssi >= -60 ? "good" : (rssi >= -75 ? "mid" : "weak");
+  return '<svg class="bars ' + lv + '" viewBox="0 0 14 14" fill="currentColor">' +
+         '<rect x="0"  y="9" width="3" height="5" rx="1"/>' +
+         '<rect x="5"  y="6" width="3" height="8" rx="1"/>' +
+         '<rect x="10" y="3" width="3" height="11" rx="1"/></svg>';
+}
+
+/* 全局忙碌控制:连接/扫描进行中时禁用所有操作按钮,
+ * 前端防抖 + 后端 503 双保险,保证"多次点击不卡死"(需求4/6) */
+var connecting = false;   /* 后端正在连接 */
+var scanning   = false;   /* 后端正在扫描 */
+
+function refreshButtons() {
+  var busy = connecting || scanning;
+  $("connectBtn").disabled = busy;
+  $("scanBtn").disabled    = busy;
+  $("connectBtn").textContent = connecting ? "连接中…" : "连接";
+  $("scanBtn").textContent    = scanning   ? "扫描中…" : "扫描周边 WiFi";
+}
+
+/* ==================== 状态轮询(需求2:显示当前 WiFi) ==================== */
+
+var lastState  = "";   /* 上次轮询的状态,用于检测状态变化 */
+var lastSsid   = "";
+var tippedDone = false;  /* 本轮连接是否已提示过结果(防重复弹提示) */
+
+function renderStatus(st) {
+  var main = $("stMain"), sub = $("stSub");
+
+  if (st.state === "connected") {
+    setDot("on");
+    main.textContent = "已连接:" + st.ssid;
+    sub.textContent  = "设备 IP:" + st.ip + " · 热点可正常上网";
+  } else if (st.state === "connecting") {
+    setDot("busy");
+    main.textContent = "正在连接:" + st.ssid + " …";
+    sub.textContent  = "请稍候,一般几秒钟";
+  } else if (st.state === "failed") {
+    setDot("err");
+    main.textContent = "未连接";
+    sub.textContent  = st.error ? st.error : "最近一次连接失败";
+  } else { /* idle */
+    setDot("");
+    main.textContent = "未连接 WiFi";
+    sub.textContent  = "可输入账号密码,或点击下方历史记录一键连接";
+  }
+
+  /* ---- 状态变化检测:连接结果提示 ---- */
+  if (lastState === "connecting" && st.state === "connected" && !tippedDone) {
+    tippedDone = true;
+    hideBanner();
+    showBanner("✓ 连接成功!已连上 " + st.ssid);
+    setTimeout(hideBanner, 4000);   /* 4 秒后自动消失 */
+  } else if (lastState === "connecting" && st.state === "failed" && !tippedDone) {
+    tippedDone = true;
+    showBanner("✗ " + (st.error || "连接失败"));
+  }
+  if (st.state === "connecting") { tippedDone = false; } /* 新一轮连接,重置提示标记 */
+
+  lastState = st.state;
+  lastSsid  = st.ssid;
+
+  /* ---- 同步本地忙碌标志(以后端状态为准) ---- */
+  connecting = (st.state === "connecting");
+  refreshButtons();
+
+  /* ---- 渲染历史列表(需求3) ---- */
+  renderSaved(st.saved || []);
+}
+
+/* ==================== 历史 WiFi 列表(需求3) ==================== */
+
+function renderSaved(list) {
+  var card = $("savedCard"), wrap = $("savedList");
+  if (!list.length) {
+    card.style.display = "none";   /* 无历史时不占界面 */
+    return;
+  }
+  card.style.display = "block";
+  wrap.innerHTML = "";
+
+  list.forEach(function(ssid){
+    var div = document.createElement("div");
+    div.className = "item";
+    div.innerHTML =
+      '<svg class="bars good" viewBox="0 0 14 14" fill="currentColor">' +
+      '<rect x="0" y="9" width="3" height="5" rx="1"/>' +
+      '<rect x="5" y="6" width="3" height="8" rx="1"/>' +
+      '<rect x="10" y="3" width="3" height="11" rx="1"/></svg>' +
+      '<span class="nm"></span>' +
+      '<button class="x" title="删除该记录">×</button>';
+    div.querySelector(".nm").textContent = ssid;   /* textContent 防 XSS */
+
+    /* 点击条目:一键重连(用设备保存的密码,saved=1) */
+    div.onclick = function(){ connectSaved(ssid); };
+
+    /* 点击 ×:删除记录(阻止冒泡,避免误触发重连) */
+    div.querySelector(".x").onclick = function(ev){
+      ev.stopPropagation();
+      api("/forget", "ssid=" + encodeURIComponent(ssid)).then(function(){
+        refreshStatus();   /* 删完立即刷新列表 */
+      });
+    };
+
+    wrap.appendChild(div);
+  });
+}
+
+/* ==================== 扫描(需求2/4) ==================== */
+
+function doScan() {
+  if (scanning) return;          /* 前端防抖:扫描中直接忽略 */
+  scanning = true;               /* 先置位再请求,防止连点 */
+  refreshButtons();
+  hideBanner();
+  $("scanWrap").className = "lst show";
+  $("scanList").innerHTML = '<div class="item"><span class="spin"></span>' +
+                            '<span class="nm">扫描中,约 2~4 秒…</span></div>';
+
+  api("/scan").then(function(res){
+    scanning = false;
+    refreshButtons();
+    var wrap = $("scanList");
+    wrap.innerHTML = "";
+
+    if (!res.aps || !res.aps.length) {
+      wrap.innerHTML = '<div class="hint">附近没有发现 WiFi</div>';
+      return;
+    }
+    /* 渲染扫描结果(后端已按信号强弱排序) */
+    res.aps.forEach(function(ap){
+      var div = document.createElement("div");
+      div.className = "item";
+      div.innerHTML = sigHtml(ap.rssi) +
+        '<span class="nm"></span>' +
+        '<span class="sig">' + ap.rssi + 'dBm' + (ap.secure ? " 🔒" : "") + '</span>';
+      div.querySelector(".nm").textContent = ap.ssid;   /* 防 XSS */
+
+      /* 点击:SSID 填入输入框,开放网络自动跳过密码 */
+      div.onclick = function(){
+        $("ssid").value = ap.ssid;
+        if (!ap.secure) { $("pass").value = ""; }
+        $("pass").focus();
+      };
+      wrap.appendChild(div);
+    });
+  }).catch(function(){
+    scanning = false;
+    refreshButtons();
+    showBanner("✗ 扫描失败,请稍后重试");
+  });
+}
+
+/* ==================== 连接(需求6) ==================== */
+
+/* 手输账号密码连接 */
+function connectManual() {
+  var ssid = $("ssid").value.trim();
+  var pass = $("pass").value;
+  if (!ssid) { showBanner("请先填写 WiFi 名称"); return; }
+  if (connecting) return;        /* 防连点 */
+
+  connecting = true;             /* 先置位,后端 503 是第二道防线 */
+  refreshButtons();
+  hideBanner();
+
+  api("/connect", "ssid=" + encodeURIComponent(ssid) +
+                  "&password=" + encodeURIComponent(pass))
+    .then(function(res){
+      if (res.ok) {
+        /* 已受理:状态由轮询驱动,这里只给即时反馈 */
+        showBanner("连接请求已发出,请稍候…");
+        setTimeout(hideBanner, 3000);
+      } else if (res.error) {
+        connecting = false;
+        refreshButtons();
+        showBanner("✗ " + res.error);   /* 如"正在连接,请稍候" */
+      }
+    })
+    .catch(function(){
+      connecting = false;
+      refreshButtons();
+      showBanner("✗ 网络请求失败");
+    });
+}
+
+/* 一键重连历史 WiFi */
+function connectSaved(ssid) {
+  if (connecting) { showBanner("正在连接中,请稍候"); return; }
+
+  connecting = true;
+  refreshButtons();
+  hideBanner();
+
+  api("/connect", "ssid=" + encodeURIComponent(ssid) + "&saved=1")
+    .then(function(res){
+      if (res.ok) {
+        showBanner("正在连接 " + ssid + " …");
+        setTimeout(hideBanner, 3000);
+      } else if (res.error) {
+        connecting = false;
+        refreshButtons();
+        showBanner("✗ " + res.error);
+      }
+    })
+    .catch(function(){
+      connecting = false;
+      refreshButtons();
+      showBanner("✗ 网络请求失败");
+    });
+}
+
+/* ==================== 页面初始化 ==================== */
+
+function refreshStatus() {
+  api("/status").then(renderStatus)
+    .catch(function(){ /* 网络抖动忽略,下轮再试 */ });
+}
+
+/* 绑定事件 */
+$("connectBtn").onclick = connectManual;
+$("scanBtn").onclick    = doScan;
+
+/* 密码显隐(需求5):点击眼睛在 text/password 之间切换 */
+$("eyeBtn").onclick = function(){
+  var p = $("pass");
+  p.type = (p.type === "password") ? "text" : "password";
+};
+
+/* 首次加载立即刷一次,之后每 2.5 秒轮询状态 */
+refreshStatus();
+setInterval(refreshStatus, 2500);
+</script>
+</body>
+</html>

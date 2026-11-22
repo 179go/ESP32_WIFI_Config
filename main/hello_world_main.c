@@ -1,205 +1,125 @@
-#include <stdio.h>
-#include <string.h>
-#include <ctype.h>
-#include "esp_event.h"
-#include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_spiffs.h"
-#include "esp_wifi.h"
-#include "esp_http_server.h"
-#include "nvs.h"
-#include "nvs_flash.h"
-#include "uart_bus.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
-#include "freertos/task.h"
+/*
+ * ============================================================================
+ * hello_world_main.c - 主程序(启动编排层)
+ * ============================================================================
+ *
+ * 【程序职责全景】
+ *   本程序是一台"配网门户"设备,启动后提供:
+ *   1. 业务串口 UART1(排针 GPIO4/5):接收外部消息并回显;
+ *   2. WiFi 热点(ESP32S3-Setup,永远在线):手机连上热点即进入配网页;
+ *   3. 配网页面:扫描 WiFi / 输密码连接 / 历史一键重连 / 显示当前网络;
+ *   4. NAPT 网络共享:连接热点的手机可借 ESP 上网。
+ *
+ * 【分层结构(工程化)】
+ *   hello_world_main.c(本文件)  ── 只做"初始化编排",不含业务细节
+ *        ├── uart_bus    业务串口:收/发/回显
+ *        ├── wifi_mgr    WiFi 管理:AP/STA/NAPT/历史/状态机
+ *        └── web_portal  配网页:HTTP 接口(页面在 storage/index.html)
+ *
+ * 【日志职责约定】
+ *   - ESP_LOGx:系统/事件日志(带 TAG、级别、时间戳),本文件的日志 TAG 为 "main";
+ *   - printf  :纯内容输出(如启动横幅),无日志格式。
+ *
+ * 【启动流程】
+ *   app_main:
+ *     1. 初始化 UART1 业务串口(失败即停机);
+ *     2. 初始化 NVS(保存历史 WiFi 的存储);
+ *     3. 挂载 SPIFFS(配网页面的文件系统);
+ *     4. 初始化 WiFi(AP+STA+NAPT+历史自动连接);
+ *     5. 启动 HTTP 配网门户;
+ *     6. 启动外网连通性巡检(每 30 秒 printf 一次结果);
+ *     7. 打印启动横幅(printf 展示)。
+ */
 
-#define WIFI_UP BIT0
-#define WIFI_FAIL BIT1
-#define MAX_RETRIES 6
-static const char *TAG = "wifi_setup";
-static EventGroupHandle_t wifi_events;
-static volatile bool connect_pending;
-static int retries;
-static char pending_ssid[33], pending_password[65];
-static volatile bool scan_busy;
+#include <stdio.h>               /* printf:启动横幅等纯内容输出 */
+#include <string.h>              /* strlen 等字符串操作 */
+#include "esp_err.h"             /* 错误码与 ESP_ERROR_CHECK 宏 */
+#include "esp_log.h"             /* 日志宏 */
+#include "esp_spiffs.h"          /* SPIFFS 文件系统(存放配网页) */
+#include "nvs_flash.h"           /* NVS 初始化(存放历史 WiFi) */
+#include "uart_bus.h"            /* 业务串口模块 */
+#include "wifi_mgr.h"            /* WiFi 管理模块 */
+#include "web_portal.h"          /* 配网门户模块 */
+#include "net_check.h"           /* 外网连通性巡检模块 */
 
-static esp_err_t reply(httpd_req_t *r, const char *status, const char *json);
+static const char *TAG = "main";   /* 本文件日志标签 */
 
-static esp_err_t scan_get(httpd_req_t *r)
+/**
+ * @brief 挂载 SPIFFS 文件系统(配网页面 index.html 的存储分区)。
+ * @note  挂载失败按致命错误处理:没有页面,配网门户毫无意义,
+ *        与其带病运行不如启动即停(快速暴露问题)。
+ */
+static void spiffs_mount_or_die(void)
 {
-    if (scan_busy) return reply(r, "503 Service Unavailable", "{\"error\":\"scan_busy\"}");
-    scan_busy = true;
-    wifi_scan_config_t cfg = {.show_hidden = false, .scan_type = WIFI_SCAN_TYPE_ACTIVE};
-    esp_err_t err = esp_wifi_scan_start(&cfg, true);
-    uint16_t count = 0;
-    if (err == ESP_OK) err = esp_wifi_scan_get_ap_num(&count);
-    if (err != ESP_OK) { scan_busy = false; return reply(r, "503 Service Unavailable", "{\"error\":\"scan_failed\"}"); }
-    if (count > 40) count = 40;
-    wifi_ap_record_t records[40];
-    if (count && esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) { scan_busy = false; return reply(r, "503 Service Unavailable", "{\"error\":\"scan_failed\"}"); }
-    char json[4096]; size_t used = 0;
-    used += snprintf(json + used, sizeof(json) - used, "{\"networks\":[");
-    for (int i = 0; i < count && used < sizeof(json) - 100; i++) {
-        char name[33]; size_t k = 0;
-        for (; k < 32 && records[i].ssid[k]; k++) {
-            unsigned char c = records[i].ssid[k];
-            name[k] = (c == '"' || c == '\\' || c < 32) ? '_' : (char)c;
-        }
-        name[k] = 0;
-        used += snprintf(json + used, sizeof(json) - used,
-            "%s{\"ssid\":\"%s\",\"rssi\":%d,\"secure\":%s}",
-            i ? "," : "", name, records[i].rssi,
-            records[i].authmode == WIFI_AUTH_OPEN ? "false" : "true");
-    }
-    snprintf(json + used, sizeof(json) - used, "]}");
-    scan_busy = false;
-    return reply(r, "200 OK", json);
+    /* 挂载配置:挂载点 /storage、分区标签 storage(见 partitions.csv) */
+    esp_vfs_spiffs_conf_t fs = {
+        .base_path = WEB_BASE_PATH,          /* 页面经 /storage/index.html 访问 */
+        .partition_label = "storage",        /* 对应 partitions.csv 里的分区名 */
+        .max_files = 4,                      /* 同时打开文件数上限(页面读取足够) */
+        .format_if_mount_failed = false,     /* 挂载失败不自动格式化:
+                                               分区内容(页面)是构建时烧入的,
+                                               格式化只会掩盖烧录问题 */
+    };
+    ESP_ERROR_CHECK(esp_vfs_spiffs_register(&fs));
+    /* ↑ ESP_ERROR_CHECK:出错时打印错误并重启,启动期配置错误应快速失败 */
+
+    size_t total = 0, used = 0;
+    esp_spiffs_info(fs.partition_label, &total, &used);
+    ESP_LOGI(TAG, "SPIFFS mounted: %u/%u bytes used", (unsigned)used, (unsigned)total);
+    /* ↑ 顺带打印分区用量,便于发现页面体积接近分区上限的问题 */
 }
 
-static bool decode(const char *src, char *dst, size_t cap)
-{
-    size_t n = 0;
-    while (*src && *src != '&') {
-        unsigned char c;
-        if (*src == '+') { c = ' '; src++; }
-        else if (*src == '%') {
-            int a = isdigit((unsigned char)src[1]) ? src[1]-'0' : tolower((unsigned char)src[1])-'a'+10;
-            int b = isdigit((unsigned char)src[2]) ? src[2]-'0' : tolower((unsigned char)src[2])-'a'+10;
-            if (a < 0 || a > 15 || b < 0 || b > 15) return false;
-            c = (a << 4) | b; src += 3;
-        } else c = (unsigned char)*src++;
-        if (!c || n + 1 >= cap) return false;
-        dst[n++] = (char)c;
-    }
-    dst[n] = 0; return true;
-}
-
-static bool field(const char *body, const char *name, char *out, size_t cap)
-{
-    char key[20]; snprintf(key, sizeof(key), "%s=", name);
-    const char *p = body;
-    while (*p) {
-        if (!strncmp(p, key, strlen(key))) return decode(p + strlen(key), out, cap);
-        p = strchr(p, '&'); if (!p) break; p++;
-    }
-    return false;
-}
-
-static esp_err_t reply(httpd_req_t *r, const char *status, const char *json)
-{
-    httpd_resp_set_status(r, status); httpd_resp_set_type(r, "application/json; charset=utf-8");
-    return httpd_resp_sendstr(r, json);
-}
-
-static esp_err_t root(httpd_req_t *r)
-{
-    FILE *f = fopen("/storage/index.html", "r");
-    if (!f) return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "storage/index.html missing");
-    httpd_resp_set_type(r, "text/html; charset=utf-8");
-    char buf[1024]; size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-        if (httpd_resp_send_chunk(r, buf, n) != ESP_OK) { fclose(f); return ESP_FAIL; }
-    fclose(f); return httpd_resp_send_chunk(r, NULL, 0);
-}
-
-static esp_err_t status(httpd_req_t *r)
-{
-    EventBits_t b = xEventGroupGetBits(wifi_events);
-    if (b & WIFI_UP) return reply(r, "200 OK", "{\"connected\":true}");
-    if (b & WIFI_FAIL) return reply(r, "200 OK", "{\"connected\":false,\"failed\":true}");
-    return reply(r, "200 OK", "{\"connected\":false,\"connecting\":true}");
-}
-
-static void wait_connection(void *arg)
-{
-    (void)arg;
-    EventBits_t b = xEventGroupWaitBits(wifi_events, WIFI_UP|WIFI_FAIL, pdFALSE, pdFALSE, pdMS_TO_TICKS(30000));
-    connect_pending = false;
-    if (b & WIFI_UP) {
-        nvs_handle_t h;
-        if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
-            esp_err_t e = nvs_set_str(h,"ssid",pending_ssid);
-            if (e == ESP_OK) e = nvs_set_str(h,"password",pending_password);
-            if (e == ESP_OK) e = nvs_commit(h);
-            if (e != ESP_OK) ESP_LOGE(TAG,"Unable to persist credentials: %s",esp_err_to_name(e));
-            nvs_close(h);
-        }
-        ESP_LOGI(TAG,"Wi-Fi connected; normal function can start now");
-    } else { xEventGroupSetBits(wifi_events,WIFI_FAIL); ESP_LOGW(TAG,"Wi-Fi failed; old saved credentials retained"); }
-    vTaskDelete(NULL);
-}
-
-static esp_err_t connect_post(httpd_req_t *r)
-{
-    if (connect_pending) return reply(r,"503 Service Unavailable","{\"message\":\"正在连接，请稍候\"}");
-    if (r->content_len <= 0 || r->content_len >= 256) return reply(r,"400 Bad Request","{\"message\":\"表单数据无效\"}");
-    char body[256]={0}; int got=0;
-    while (got < r->content_len) { int n=httpd_req_recv(r,body+got,r->content_len-got); if(n<=0)return ESP_FAIL; got+=n; }
-    if (!field(body,"ssid",pending_ssid,sizeof(pending_ssid)) || !pending_ssid[0] ||
-        !field(body,"password",pending_password,sizeof(pending_password)))
-        return reply(r,"400 Bad Request","{\"message\":\"SSID 或密码格式无效\"}");
-    wifi_config_t cfg={0}; strlcpy((char*)cfg.sta.ssid,pending_ssid,sizeof(cfg.sta.ssid));
-    strlcpy((char*)cfg.sta.password,pending_password,sizeof(cfg.sta.password));
-    xEventGroupClearBits(wifi_events,WIFI_UP|WIFI_FAIL); retries=0; connect_pending=true;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA,&cfg)); ESP_ERROR_CHECK(esp_wifi_connect());
-    if(xTaskCreate(wait_connection,"wifi_wait",4096,NULL,5,NULL)!=pdPASS){connect_pending=false;return reply(r,"503 Service Unavailable","{\"message\":\"系统繁忙\"}");}
-    return reply(r,"200 OK","{\"message\":\"正在连接\"}");
-}
-
-static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    (void)arg;(void)data;
-    if(base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED){
-        if(retries++ < MAX_RETRIES) esp_wifi_connect();
-        else {xEventGroupSetBits(wifi_events,WIFI_FAIL); if(!connect_pending) ESP_LOGW(TAG,"Saved network unavailable; setup portal remains available");}
-    } else if(base==IP_EVENT && id==IP_EVENT_STA_GOT_IP){retries=0;xEventGroupClearBits(wifi_events,WIFI_FAIL);xEventGroupSetBits(wifi_events,WIFI_UP);}
-}
-
+/**
+ * @brief 程序入口:按依赖顺序编排各模块初始化。
+ */
 void app_main(void)
 {
-    /* 业务串口 UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显,
-     * 独立模块,失败即中止启动,避免带病运行 */
+    /* ================= 1. 业务串口 ================= */
+    /* UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显。
+     * 该模块独立于配网业务,放在最前面,后续模块失败也能串口报错 */
     ESP_ERROR_CHECK(uart_bus_init());
 
-    esp_err_t e=nvs_flash_init();
-    if(e==ESP_ERR_NVS_NO_FREE_PAGES||e==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());ESP_ERROR_CHECK(nvs_flash_init());}else ESP_ERROR_CHECK(e);
-    wifi_events=xEventGroupCreate();
-    ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_ap();esp_netif_create_default_wifi_sta();
-    wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&init));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
-
-    esp_vfs_spiffs_conf_t fs={.base_path="/storage",.partition_label="storage",.max_files=4,.format_if_mount_failed=false};
-    ESP_ERROR_CHECK(esp_vfs_spiffs_register(&fs));
-    wifi_config_t ap={0};strlcpy((char*)ap.ap.ssid,"ESP32S3-Setup",sizeof(ap.ap.ssid));
-    ap.ap.ssid_len=strlen((char*)ap.ap.ssid);ap.ap.channel=1;ap.ap.max_connection=4;ap.ap.authmode=WIFI_AUTH_OPEN;
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP,&ap));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    httpd_config_t hc=HTTPD_DEFAULT_CONFIG();httpd_handle_t server;ESP_ERROR_CHECK(httpd_start(&server,&hc));
-    httpd_uri_t u1={.uri="/",.method=HTTP_GET,.handler=root};
-    httpd_uri_t u2={.uri="/connect",.method=HTTP_POST,.handler=connect_post};
-    httpd_uri_t u3={.uri="/status",.method=HTTP_GET,.handler=status};
-    httpd_uri_t u4={.uri="/scan",.method=HTTP_GET,.handler=scan_get};
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server,&u1));ESP_ERROR_CHECK(httpd_register_uri_handler(server,&u2));ESP_ERROR_CHECK(httpd_register_uri_handler(server,&u3));ESP_ERROR_CHECK(httpd_register_uri_handler(server,&u4));
-
-    char ssid[33]={0},pass[65]={0};size_t sl=sizeof(ssid),pl=sizeof(pass);nvs_handle_t h;
-    if(nvs_open("wifi",NVS_READONLY,&h)==ESP_OK){
-        if(nvs_get_str(h,"ssid",ssid,&sl)==ESP_OK && nvs_get_str(h,"password",pass,&pl)==ESP_OK && ssid[0]){
-            wifi_config_t sta={0};strlcpy((char*)sta.sta.ssid,ssid,sizeof(sta.sta.ssid));strlcpy((char*)sta.sta.password,pass,sizeof(sta.sta.password));
-            ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA,&sta));ESP_ERROR_CHECK(esp_wifi_connect());ESP_LOGI(TAG,"Trying saved Wi-Fi credentials");
-        }
-        nvs_close(h);
+    /* ================= 2. NVS 存储 ================= */
+    /* NVS 用于保存历史 WiFi 列表(最多 5 条,含密码),必须最先初始化。
+     * 注意:NVS 分区损坏(无空闲页)或版本升级时需擦除重建——
+     * 这里按官方推荐做法处理:擦除后重新初始化 */
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS damaged, erasing and retrying...");
+        ESP_ERROR_CHECK(nvs_flash_erase());   /* 擦除整个 NVS 分区 */
+        ESP_ERROR_CHECK(nvs_flash_init());    /* 重新初始化 */
+    } else {
+        ESP_ERROR_CHECK(err);                 /* 其他错误直接致命 */
     }
-    ESP_LOGI(TAG,"Connect to ESP32S3-Setup and open http://192.168.4.1");
 
-    /* 业务信息横幅:纯内容展示,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
+    /* ================= 3. SPIFFS(配网页面) ================= */
+    spiffs_mount_or_die();
+
+    /* ================= 4. WiFi(AP+STA+NAPT+历史自动连接) ================= */
+    /* wifi_mgr_init 内部完成:
+     *   - 热点 ESP32S3-Setup 上线(永远在线);
+     *   - STA 空配置待命;
+     *   - 若历史有记录,自动连接最近一条;
+     *   - 开启 NAPT,热点用户可借 ESP 上网 */
+    ESP_ERROR_CHECK(wifi_mgr_init());
+
+    /* ================= 5. HTTP 配网门户 ================= */
+    ESP_ERROR_CHECK(web_portal_start());
+
+    /* ================= 6. 外网连通性巡检 ================= */
+    /* 每 30 秒探测一次外网,printf 输出成功/失败,常驻后台任务 */
+    ESP_ERROR_CHECK(net_check_start());
+
+    /* ================= 7. 启动横幅 ================= */
+    /* 纯内容输出,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
      * console 当前双通道输出(USB1=UART0, USB2=USB-Serial-JTAG),两边均可见 */
-    printf("\n========================================\n"
+    ESP_LOGI(TAG, "setup portal ready at http://192.168.4.1");
+
+    printf("\n"
+           "========================================\n"
            " ESP32-S3 Wi-Fi Setup Portal\n"
-           " AP : ESP32S3-Setup (http://192.168.4.1)\n"
-           " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200 (J1 Pin3/Pin4)\n"
-           "========================================\n\n");
+           " AP : %s (http://192.168.4.1)\n"
+           " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200\n"
+           "========================================\n\n",
+           WIFI_MGR_AP_SSID);
 }
