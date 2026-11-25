@@ -6,8 +6,9 @@
  * 【接口清单】
  *   GET  /          → 配网页(SPIFFS 的 index.html,流式发送)
  *   GET  /status    → {"state":..., "ssid":..., "ip":..., "error":..., "saved":[...]}
- *   GET  /scan      → {"aps":[{"ssid":..., "rssi":..., "secure":...}, ...]}
- *   POST /connect   → 表单 ssid+password(或 saved=1 用历史密码)发起连接
+ *   GET  /scan      → {"aps":[{"ssid":..., "rssi":..., "secure":..., "enterprise":...}, ...]}
+ *   POST /connect   → 表单 ssid+password(或 saved=1 用历史密码,
+ *                     或 enterprise=1&username=xx&password=yy 走 802.1X)发起连接
  *   POST /forget    → 表单 ssid 删除历史记录
  *
  * 【工程化要点】
@@ -41,6 +42,7 @@ static esp_err_t reply_json(httpd_req_t *r, const char *status, cJSON *root)
 {
     httpd_resp_set_status(r, status);                    /* 设置状态行 */
     httpd_resp_set_type(r, "application/json; charset=utf-8"); /* 声明 JSON 编码 */
+    httpd_resp_set_hdr(r, "Cache-Control", "no-store"); /* 动态状态禁止浏览器缓存 */
 
     char *txt = cJSON_PrintUnformatted(root);  /* 紧凑序列化(无空白,省流量) */
     cJSON_Delete(root);                        /* 用完即删,防内存泄漏 */
@@ -140,7 +142,8 @@ static esp_err_t root_handler(httpd_req_t *r)
                                    "index.html missing, check SPIFFS partition");
     }
 
-    httpd_resp_set_type(r, "text/html; charset=utf-8");  /* 声明页面编码 */
+    httpd_resp_set_type(r, "text/html; charset=utf-8");   /* 声明页面编码 */
+    httpd_resp_set_hdr(r, "Cache-Control", "no-cache");   /* 使用缓存页面前先重新验证 */
 
     char buf[1024];   /* 分块缓冲:每次读 1KB */
     size_t n;
@@ -153,6 +156,18 @@ static esp_err_t root_handler(httpd_req_t *r)
     fclose(f);
     httpd_resp_send_chunk(r, NULL, 0);  /* 长度 0 表示分块结束 */
     return ESP_OK;
+}
+
+/* 状态枚举只在这里转换一次,/status 与 /connect 的响应保持一致 */
+static const char *wifi_state_to_str(wifi_mgr_state_t state)
+{
+    switch (state) {
+    case WIFI_MGR_CONNECTING:   return "connecting";
+    case WIFI_MGR_CONNECTED:    return "connected";
+    case WIFI_MGR_RECONNECTING: return "reconnecting";
+    case WIFI_MGR_FAILED:       return "failed";
+    default:                    return "idle";
+    }
 }
 
 /**
@@ -168,16 +183,10 @@ static esp_err_t status_handler(httpd_req_t *r)
 
     cJSON *root = cJSON_CreateObject();
 
-    /* 状态枚举 → 字符串,前端 switch 判断 */
-    const char *state_str = "idle";
-    if (st.state == WIFI_MGR_CONNECTING) state_str = "connecting";
-    else if (st.state == WIFI_MGR_CONNECTED) state_str = "connected";
-    else if (st.state == WIFI_MGR_FAILED) state_str = "failed";
-
-    cJSON_AddStringToObject(root, "state", state_str);
+    cJSON_AddStringToObject(root, "state", wifi_state_to_str(st.state));
     cJSON_AddStringToObject(root, "ssid", st.ssid);   /* 当前 WiFi(未连接时为空串) */
     cJSON_AddStringToObject(root, "ip", st.ip);       /* 当前 IP(未连接时为空串) */
-    if (st.error) {
+    if (st.error[0]) {
         cJSON_AddStringToObject(root, "error", st.error);  /* 失败原因(无错则为 null) */
     } else {
         cJSON_AddNullToObject(root, "error");
@@ -203,38 +212,40 @@ static esp_err_t scan_handler(httpd_req_t *r)
 
     esp_err_t err = wifi_mgr_scan(aps, 40, &count);
     if (err == ESP_ERR_INVALID_STATE) {
-        /* 上一次扫描未结束:提示稍候,而不是让前端死等 */
-        return reply_err(r, "503 Service Unavailable", "扫描进行中,请稍候");
+        /* 可能是"扫描进行中",也可能是"正在连接"(连接期间禁止扫描) */
+        return reply_err(r, "503 Service Unavailable", "正在连接或扫描中,请稍候");
     }
     if (err != ESP_OK) {
         return reply_err(r, "500 Internal Server Error", "扫描失败,请重试");
     }
 
-    cJSON *root = cJSON_CreateObject();
-    cJSON *list = cJSON_AddArrayToObject(root, "aps");
+    cJSON *root = cJSON_CreateObject(); // 创建根，一般是一个对象{}
+    cJSON *list = cJSON_AddArrayToObject(root, "aps"); // 创建数组，添加到根对象中[]
     for (int i = 0; i < count; i++) {
-        cJSON *item = cJSON_CreateObject();
-        cJSON_AddStringToObject(item, "ssid", aps[i].ssid);
+        cJSON *item = cJSON_CreateObject(); // 创建对象
+        cJSON_AddStringToObject(item, "ssid", aps[i].ssid); // 添加字符串字段
         cJSON_AddNumberToObject(item, "rssi", aps[i].rssi);
         cJSON_AddBoolToObject(item, "secure", aps[i].secure);
-        cJSON_AddItemToArray(list, item);
+        cJSON_AddBoolToObject(item, "enterprise", aps[i].enterprise);  /* 前端据此弹出用户名+密码 */
+        cJSON_AddItemToArray(list, item); // 添加到数组中
     }
     return reply_json(r, "200 OK", root);
 }
 
 /**
  * @brief POST /connect —— 发起连接。
- *        两种模式:
+ *        三种模式:
  *         1. 手输模式:表单 ssid + password;
- *         2. 一键重连:表单 ssid + saved=1(用历史保存的密码)。
+ *         2. 一键重连:表单 ssid + saved=1(用历史保存的凭据);
+ *         3. 企业网络:表单 ssid + enterprise=1 + username + password。
  */
 static esp_err_t connect_handler(httpd_req_t *r)
 {
-    /* ---- 读取表单 body(限定 512 字节,足够容纳 SSID+密码)---- */
-    if (r->content_len <= 0 || r->content_len >= 512) {
+    /* ---- 读取表单 body(限定 768 字节:含 SSID+用户名+密码,URL 编码后可能超过 512)---- */
+    if (r->content_len <= 0 || r->content_len >= 768) {
         return reply_err(r, "400 Bad Request", "表单数据无效");
     }
-    char body[512] = {0};
+    char body[768] = {0};
     int got = 0;
     while (got < r->content_len) {
         int n = httpd_req_recv(r, body + got, r->content_len - got);
@@ -250,16 +261,32 @@ static esp_err_t connect_handler(httpd_req_t *r)
         return reply_err(r, "400 Bad Request", "SSID 无效");
     }
 
-    /* ---- 提取 saved 标志:决定用历史密码还是表单密码 ---- */
+    /* ---- 提取 enterprise 标志:企业网络需要用户名+密码 ---- */
+    char ent[4];
+    bool is_ent = form_field(body, "enterprise", ent, sizeof(ent))
+                  && ent[0] == '1';
+
+    /* ---- 提取 saved 标志:决定用历史凭据还是表单凭据 ---- */
     char saved[4];
     bool use_saved = form_field(body, "saved", saved, sizeof(saved))
-                     && saved[0] == '1';   /* saved=1 才启用历史密码模式 */
+                     && saved[0] == '1';   /* saved=1 才启用历史凭据模式 */
 
     esp_err_t err;
-    if (use_saved) {
+    if (is_ent) {
+        char user[WIFI_MGR_USER_LEN];
+        char pass[WIFI_MGR_PASS_LEN];
+        if (!form_field(body, "username", user, sizeof(user)) || !user[0]) {
+            return reply_err(r, "400 Bad Request", "请填写企业网络用户名");
+        }
+        if (!form_field(body, "password", pass, sizeof(pass)) || !pass[0]) {
+            return reply_err(r, "400 Bad Request", "请填写企业网络密码");
+        }
+        err = wifi_mgr_connect_enterprise(ssid, user, pass);
+    } else if (use_saved) {
         err = wifi_mgr_connect_saved(ssid);   /* 一键重连历史 WiFi */
     } else {
-        char pass[WIFI_MGR_PASS_LEN];
+        char pass[WIFI_MGR_PASS_LEN] = {0};   /* 必须清零:字段缺失时 form_field 不写 out,
+                                               * 否则会把栈上的垃圾数据当成密码传下去 */
         form_field(body, "password", pass, sizeof(pass)); /* 开放网络可无此字段 */
         err = wifi_mgr_connect(ssid, pass);
     }
@@ -273,13 +300,27 @@ static esp_err_t connect_handler(httpd_req_t *r)
     if (err == ESP_ERR_NOT_FOUND) {
         return reply_err(r, "404 Not Found", "历史记录中无此 WiFi");
     }
+    if (err == ESP_ERR_INVALID_ARG) {
+        return reply_err(r, "400 Bad Request", "用户名或密码格式不正确");
+    }
     if (err != ESP_OK) {
         return reply_err(r, "500 Internal Server Error", "连接失败,请重试");
     }
 
+    /* 相同 SSID+凭据的重复请求会在 wifi_mgr 内幂等返回。
+     * 读取真实快照,不能把这种情况误报成 connecting */
+    wifi_mgr_status_t st;
+    const char *state = "connecting";
+    bool already_connected = false;
+    if (wifi_mgr_status_get(&st) == ESP_OK) {
+        state = wifi_state_to_str(st.state);
+        already_connected = (st.state == WIFI_MGR_CONNECTED);
+    }
+
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
-    cJSON_AddStringToObject(root, "state", "connecting");
+    cJSON_AddStringToObject(root, "state", state);
+    cJSON_AddBoolToObject(root, "already_connected", already_connected);
     return reply_json(r, "200 OK", root);
 }
 
@@ -306,7 +347,10 @@ static esp_err_t forget_handler(httpd_req_t *r)
         return reply_err(r, "400 Bad Request", "SSID 无效");
     }
 
-    wifi_mgr_forget(ssid);   /* 删除(不存在也幂等) */
+    esp_err_t err = wifi_mgr_forget(ssid);
+    if (err != ESP_OK) {
+        return reply_err(r, "500 Internal Server Error", "历史记录保存失败,请重试");
+    }
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);

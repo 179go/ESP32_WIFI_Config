@@ -60,6 +60,7 @@ static void spiffs_mount_or_die(void)
                                                分区内容(页面)是构建时烧入的,
                                                格式化只会掩盖烧录问题 */
     };
+    //调用 esp_vfs_spiffs_register(&fs) 完成 SPIFFS 挂载并将其注册进 ESP-IDF 的 VFS 层，之后才能用标准 C 文件接口（如 fopen("/storage/index.html", "r")）读写文件。
     ESP_ERROR_CHECK(esp_vfs_spiffs_register(&fs));
     /* ↑ ESP_ERROR_CHECK:出错时打印错误并重启,启动期配置错误应快速失败 */
 
@@ -74,21 +75,28 @@ static void spiffs_mount_or_die(void)
  */
 void app_main(void)
 {
+    // 只把 "wifi" 标签的日志级别提升到 WARN，抑制其 Info 输出
+    esp_log_level_set("wifi", ESP_LOG_WARN);
+
     /* ================= 1. 业务串口 ================= */
     /* UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显。
      * 该模块独立于配网业务,放在最前面,后续模块失败也能串口报错 */
-    ESP_ERROR_CHECK(uart_bus_init());
+    // ESP_ERROR_CHECK(uart_bus_init()); // 串口初始化函数返回类型必须是 esp_err_t，如果错误会打印信息，然后esp重启
 
     /* ================= 2. NVS 存储 ================= */
     /* NVS 用于保存历史 WiFi 列表(最多 5 条,含密码),必须最先初始化。
      * 注意:NVS 分区损坏(无空闲页)或版本升级时需擦除重建——
      * 这里按官方推荐做法处理:擦除后重新初始化 */
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    // ESP_ERR_NVS_NEW_VERSION_FOUND标识当前nvs的数据格式与当前固件的nvs驱动不匹配，所以直接情况数据重新初始化
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) 
+    {
         ESP_LOGW(TAG, "NVS damaged, erasing and retrying...");
         ESP_ERROR_CHECK(nvs_flash_erase());   /* 擦除整个 NVS 分区 */
         ESP_ERROR_CHECK(nvs_flash_init());    /* 重新初始化 */
-    } else {
+    } 
+    else 
+    {
         ESP_ERROR_CHECK(err);                 /* 其他错误直接致命 */
     }
 
@@ -122,4 +130,6 @@ void app_main(void)
            " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200\n"
            "========================================\n\n",
            WIFI_MGR_AP_SSID);
+
+    printf(" Open OCD exame\n");
 }

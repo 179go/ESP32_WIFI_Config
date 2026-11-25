@@ -35,6 +35,8 @@ static const char *TAG = "net_check";   /* 内部调试日志标签 */
 #define NET_CHECK_HOST                "www.baidu.com"  /* 探测目标域名 */
 #define NET_CHECK_PORT                80               /* 探测目标端口 */
 
+static uint32_t g_net_disconnect = 0;
+
 /**
  * @brief 执行一次外网探测(DNS + TCP 连接)。
  * @return true 外网可达;false 解析失败/连接失败/超时。
@@ -117,9 +119,10 @@ static void net_check_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(NET_CHECK_INTERVAL_MS));
 
         if (probe_once()) {
-            printf("[NET] 外网连接成功 (%s:%d)\n", NET_CHECK_HOST, NET_CHECK_PORT);
+            printf("[NET] connect net success (%s:%d)\n", NET_CHECK_HOST, NET_CHECK_PORT);
         } else {
-            printf("[NET] 外网连接失败 (%s:%d)\n", NET_CHECK_HOST, NET_CHECK_PORT);
+            g_net_disconnect++;
+            printf("[NET] connect net fail (%s:%d), disconnect timers: %u \n", NET_CHECK_HOST, NET_CHECK_PORT, (unsigned int)g_net_disconnect);
         }
     }
 }

@@ -13,7 +13,10 @@
     - 点击"扫描 WiFi"才调用 GET /scan(列表默认隐藏,按需显示);
         扫描期间按钮禁用,后端亦拒绝并发(503),双保险不卡死;
     - 点击扫描结果:SSID 自动填入输入框,等待输密码;
-    - 点击历史条目:POST /connect saved=1,用设备保存的密码一键重连;
+        若该 WiFi 是企业级(802.1X)网络,则弹出"用户名+密码"对话框,
+        填写后直接发起企业认证连接(公司 WiFi 场景);
+    - 点击历史条目:POST /connect saved=1,用设备保存的凭据一键重连
+        (企业网络会自动带上保存的用户名);
         连接期间所有按钮禁用,重复点击被前后端双层拦截;
     - 密码输入框支持"眼睛"按钮切换明文/密文;
     - 连接失败(密码错误/找不到 WiFi/超时):错误横幅展示后端原因。
@@ -130,6 +133,30 @@
     border-radius: 50%; animation: rot .8s linear infinite;
   }
   @keyframes rot { to { transform: rotate(360deg); } }
+
+  /* ============ 企业网络认证弹窗 ============ */
+  .mask {
+    display: none; position: fixed; inset: 0; z-index: 20;
+    background: rgba(15,25,45,.55);
+    align-items: center; justify-content: center; padding: 18px;
+  }
+  .mask.show { display: flex; }
+  .modal {
+    width: 100%; max-width: 400px; background: #fff;
+    border-radius: 16px; padding: 20px 18px;
+    box-shadow: 0 14px 40px rgba(0,0,0,.35);
+    animation: pop .16s ease-out;
+  }
+  @keyframes pop { from { transform: scale(.94); opacity: .4; } }
+  .modal .mtitle { font-size: 17px; font-weight: 700; text-align: center; }
+  .modal .msub {
+    font-size: 12.5px; color: #778; text-align: center;
+    margin: 4px 0 6px; line-height: 1.5; word-break: break-all;
+  }
+  .tag {
+    display: inline-block; font-size: 11px; color: #7c3aed;
+    background: #f3e8ff; border-radius: 5px; padding: 1px 5px; margin-left: 4px;
+  }
 </style>
 </head>
 <body>
@@ -175,10 +202,32 @@
     <!-- 扫描结果列表(需求2:默认隐藏,点击扫描才显示) -->
     <div class="lst" id="scanWrap">
       <div id="scanList"></div>
-      <div class="hint">点击名称自动填入上方输入框</div>
+      <div class="hint">点击名称自动填入上方输入框;企业级 WiFi 会弹出账号密码框</div>
     </div>
   </div>
 
+</div>
+
+<!-- ================= 企业级 WiFi 认证弹窗(802.1X) ================= -->
+<div class="mask" id="entMask">
+  <div class="modal">
+    <div class="mtitle">企业级 WiFi 认证</div>
+    <div class="msub" id="entSsid"></div>
+
+    <label for="entUser">用户名 / 账号</label>
+    <input type="text" id="entUser" maxlength="64" autocomplete="username"
+           placeholder="公司网络账号,如工号或邮箱前缀">
+
+    <label for="entPass">密码</label>
+    <div class="row">
+      <input type="password" id="entPass" maxlength="64" autocomplete="current-password"
+             placeholder="公司网络密码">
+      <button class="eye" id="entEye" type="button" title="显示/隐藏密码">👁</button>
+    </div>
+
+    <button class="btn" id="entOk">连接</button>
+    <button class="btn ghost" id="entCancel">取消</button>
+  </div>
 </div>
 
 <script>
@@ -190,7 +239,7 @@ var $ = function(id){ return document.getElementById(id); };
 
 /* 封装 fetch:POST 表单 / GET JSON 统一出口 */
 function api(url, body) {
-  var opt = {};
+  var opt = {cache: "no-store"};
   if (body !== undefined) {
     opt.method = "POST";
     opt.headers = {"Content-Type": "application/x-www-form-urlencoded"};
@@ -225,15 +274,17 @@ function sigHtml(rssi) {
 
 /* 全局忙碌控制:连接/扫描进行中时禁用所有操作按钮,
  * 前端防抖 + 后端 503 双保险,保证"多次点击不卡死"(需求4/6) */
-var connecting = false;   /* 后端正在连接 */
+var connecting = false;   /* 后端正在执行新的连接 */
+var reconnecting = false; /* 后台自动重连,仍允许用户手动切换网络 */
 var scanning   = false;   /* 后端正在扫描 */
 
 function refreshButtons() {
   var busy = connecting || scanning;
   $("connectBtn").disabled = busy;
-  $("scanBtn").disabled    = busy;
+  $("scanBtn").disabled    = busy || reconnecting;
   $("connectBtn").textContent = connecting ? "连接中…" : "连接";
-  $("scanBtn").textContent    = scanning   ? "扫描中…" : "扫描周边 WiFi";
+  $("scanBtn").textContent    = scanning ? "扫描中…" :
+                                (reconnecting ? "重连中,暂不可扫描" : "扫描周边 WiFi");
 }
 
 /* ==================== 状态轮询(需求2:显示当前 WiFi) ==================== */
@@ -253,9 +304,13 @@ function renderStatus(st) {
     setDot("busy");
     main.textContent = "正在连接:" + st.ssid + " …";
     sub.textContent  = "请稍候,一般几秒钟";
+  } else if (st.state === "reconnecting") {
+    setDot("busy");
+    main.textContent = "正在恢复网络:" + (st.ssid || "未知 WiFi");
+    sub.textContent  = st.error ? st.error : "后台自动重连中,仍可手动选择其他网络";
   } else if (st.state === "failed") {
     setDot("err");
-    main.textContent = "未连接";
+    main.textContent = st.ssid ? "未连接:" + st.ssid : "未连接";
     sub.textContent  = st.error ? st.error : "最近一次连接失败";
   } else { /* idle */
     setDot("");
@@ -264,22 +319,27 @@ function renderStatus(st) {
   }
 
   /* ---- 状态变化检测:连接结果提示 ---- */
-  if (lastState === "connecting" && st.state === "connected" && !tippedDone) {
+  if ((lastState === "connecting" || lastState === "reconnecting" || lastState === "") &&
+      st.state === "connected" && !tippedDone) {
     tippedDone = true;
     hideBanner();
-    showBanner("✓ 连接成功!已连上 " + st.ssid);
+    showBanner("✓ 已连接 " + st.ssid);
     setTimeout(hideBanner, 4000);   /* 4 秒后自动消失 */
-  } else if (lastState === "connecting" && st.state === "failed" && !tippedDone) {
+  } else if ((lastState === "connecting" || lastState === "reconnecting") &&
+             st.state === "failed" && !tippedDone) {
     tippedDone = true;
     showBanner("✗ " + (st.error || "连接失败"));
   }
-  if (st.state === "connecting") { tippedDone = false; } /* 新一轮连接,重置提示标记 */
+  if (st.state === "connecting" || st.state === "reconnecting") {
+    tippedDone = false;             /* 新一轮连接/重连,重置提示标记 */
+  }
 
   lastState = st.state;
   lastSsid  = st.ssid;
 
   /* ---- 同步本地忙碌标志(以后端状态为准) ---- */
   connecting = (st.state === "connecting");
+  reconnecting = (st.state === "reconnecting");
   refreshButtons();
 
   /* ---- 渲染历史列表(需求3) ---- */
@@ -328,6 +388,11 @@ function renderSaved(list) {
 
 function doScan() {
   if (scanning) return;          /* 前端防抖:扫描中直接忽略 */
+  if (connecting) {              /* 新增：正在连接时，拦截扫描 */
+    showBanner("正在连接,请稍后再扫描");
+    return;
+  }
+  if (reconnecting) { showBanner("正在恢复网络,请稍后再扫描"); return; }
   scanning = true;               /* 先置位再请求,防止连点 */
   refreshButtons();
   hideBanner();
@@ -351,11 +416,16 @@ function doScan() {
       div.className = "item";
       div.innerHTML = sigHtml(ap.rssi) +
         '<span class="nm"></span>' +
-        '<span class="sig">' + ap.rssi + 'dBm' + (ap.secure ? " 🔒" : "") + '</span>';
+        '<span class="sig">' + ap.rssi + 'dBm' + (ap.secure ? " 🔒" : "") +
+          (ap.enterprise ? '<span class="tag">企业</span>' : "") + '</span>';
       div.querySelector(".nm").textContent = ap.ssid;   /* 防 XSS */
 
-      /* 点击:SSID 填入输入框,开放网络自动跳过密码 */
+      /* 点击:企业网络弹账号密码框;普通网络把 SSID 填入输入框 */
       div.onclick = function(){
+        if (ap.enterprise) {
+          openEntDialog(ap.ssid);      /* 802.1X:必须用用户名+密码 */
+          return;
+        }
         $("ssid").value = ap.ssid;
         if (!ap.secure) { $("pass").value = ""; }
         $("pass").focus();
@@ -371,11 +441,28 @@ function doScan() {
 
 /* ==================== 连接(需求6) ==================== */
 
+/* 后端已受理后统一处理:重复连接当前 Wi-Fi 时直接显示已连接 */
+function connectAccepted(res, ssid) {
+  if (res.state === "connected" || res.already_connected) {
+    connecting = false;
+    refreshButtons();
+    showBanner("✓ 已连接 " + ssid);
+  } else {
+    showBanner("连接请求已发出,请稍候…");
+  }
+  setTimeout(hideBanner, 3000);
+  refreshStatus();
+}
+
 /* 手输账号密码连接 */
 function connectManual() {
   var ssid = $("ssid").value.trim();
   var pass = $("pass").value;
   if (!ssid) { showBanner("请先填写 WiFi 名称"); return; }
+  if (lastState === "connected" && lastSsid === ssid && !pass) {
+    showBanner("当前已连接 " + ssid + ",无需重复连接");
+    return;                              /* 防止空密码误触发断开重连 */
+  }
   if (connecting) return;        /* 防连点 */
 
   connecting = true;             /* 先置位,后端 503 是第二道防线 */
@@ -386,9 +473,7 @@ function connectManual() {
                   "&password=" + encodeURIComponent(pass))
     .then(function(res){
       if (res.ok) {
-        /* 已受理:状态由轮询驱动,这里只给即时反馈 */
-        showBanner("连接请求已发出,请稍候…");
-        setTimeout(hideBanner, 3000);
+        connectAccepted(res, ssid);
       } else if (res.error) {
         connecting = false;
         refreshButtons();
@@ -413,8 +498,7 @@ function connectSaved(ssid) {
   api("/connect", "ssid=" + encodeURIComponent(ssid) + "&saved=1")
     .then(function(res){
       if (res.ok) {
-        showBanner("正在连接 " + ssid + " …");
-        setTimeout(hideBanner, 3000);
+        connectAccepted(res, ssid);
       } else if (res.error) {
         connecting = false;
         refreshButtons();
@@ -428,11 +512,79 @@ function connectSaved(ssid) {
     });
 }
 
+/* ==================== 企业级 WiFi 认证(802.1X) ==================== */
+
+var entSsid = "";   /* 当前弹窗对应的企业 WiFi 名称 */
+
+/* 打开弹窗:把 SSID 展示出来,清空上次输入,聚焦用户名 */
+function openEntDialog(ssid) {
+  if (connecting) { showBanner("正在连接中,请稍候"); return; }
+  entSsid = ssid;
+  $("entSsid").textContent = "“" + ssid + "” 是企业网络,请输入你的账号和密码";
+  $("entUser").value = "";
+  $("entPass").value = "";
+  $("entOk").disabled = false;
+  $("entOk").textContent = "连接";
+  $("entMask").className = "mask show";
+  setTimeout(function(){ $("entUser").focus(); }, 50);
+}
+
+function closeEntDialog() {
+  $("entMask").className = "mask";
+}
+
+/* 弹窗内"连接":提交企业认证凭据 */
+function connectEnterprise() {
+  var user = $("entUser").value.trim();
+  var pass = $("entPass").value;
+  if (!entSsid) { closeEntDialog(); return; }
+  if (!user) { showBanner("请填写企业网络用户名"); return; }
+  if (!pass) { showBanner("请填写企业网络密码"); return; }
+  if (connecting) { showBanner("正在连接中,请稍候"); return; }
+
+  connecting = true;                 /* 先置位,后端 503 是第二道防线 */
+  refreshButtons();
+  $("entOk").disabled = true;
+  $("entOk").textContent = "连接中…";
+  hideBanner();
+
+  api("/connect", "ssid=" + encodeURIComponent(entSsid) +
+                  "&enterprise=1" +
+                  "&username=" + encodeURIComponent(user) +
+                  "&password=" + encodeURIComponent(pass))
+    .then(function(res){
+      if (res.ok) {
+        closeEntDialog();            /* 已受理,结果由状态轮询反馈 */
+        connectAccepted(res, entSsid);
+      } else {
+        connecting = false;
+        refreshButtons();
+        $("entOk").disabled = false;
+        $("entOk").textContent = "连接";
+        showBanner("✗ " + (res.error || "连接失败"));
+      }
+    })
+    .catch(function(){
+      connecting = false;
+      refreshButtons();
+      $("entOk").disabled = false;
+      $("entOk").textContent = "连接";
+      showBanner("✗ 网络请求失败");
+    });
+}
+
 /* ==================== 页面初始化 ==================== */
 
+var statusBusy = false;   /* 防止慢请求与 2.5 秒定时器叠加、旧响应覆盖新状态 */
 function refreshStatus() {
-  api("/status").then(renderStatus)
-    .catch(function(){ /* 网络抖动忽略,下轮再试 */ });
+  if (statusBusy) return;
+  statusBusy = true;
+  api("/status").then(function(st){
+    statusBusy = false;
+    renderStatus(st);
+  }).catch(function(){
+    statusBusy = false;   /* 网络抖动忽略,下轮再试 */
+  });
 }
 
 /* 绑定事件 */
@@ -443,6 +595,21 @@ $("scanBtn").onclick    = doScan;
 $("eyeBtn").onclick = function(){
   var p = $("pass");
   p.type = (p.type === "password") ? "text" : "password";
+};
+
+/* 企业认证弹窗:连接 / 取消 / 密码显隐 / 点击遮罩关闭 */
+$("entOk").onclick     = connectEnterprise;
+$("entCancel").onclick = closeEntDialog;
+$("entMask").onclick = function(ev){
+  if (ev.target === $("entMask")) closeEntDialog();   /* 只点遮罩才关闭 */
+};
+$("entEye").onclick = function(){
+  var p = $("entPass");
+  p.type = (p.type === "password") ? "text" : "password";
+};
+/* 弹窗内回车直接提交 */
+$("entPass").onkeydown = function(ev){
+  if (ev.key === "Enter") connectEnterprise();
 };
 
 /* 首次加载立即刷一次,之后每 2.5 秒轮询状态 */

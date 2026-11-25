@@ -20,6 +20,7 @@
 #include "freertos/event_groups.h" /* 事件组:连接结果同步 */
 #include "esp_log.h"             /* 日志宏 */
 #include "esp_wifi.h"            /* WiFi 驱动 API */
+#include "esp_eap_client.h"      /* 企业级认证(802.1X)EAP 客户端 API */
 #include "esp_event.h"           /* 事件循环 API */
 #include "esp_netif.h"           /* 网络接口 API(NAPT/DNS/DHCP) */
 #include "nvs.h"                 /* 非易失存储:保存历史 WiFi */
@@ -45,19 +46,32 @@ static char   s_ssid[WIFI_MGR_AP_NAME_LEN];        /* 当前连接的 WiFi 名 *
 static char   s_ip[16];                            /* 当前 STA 的 IP 字符串 */
 static const char *s_error = NULL;                 /* 最近失败原因(指向静态字符串) */
 
-static volatile bool s_connect_pending;    /* 是否处于"用户发起的连接"过程中 */
-static volatile bool s_auto_reconnect;     /* 是否处于"意外断开自动重连"过程中 */
+/* 连接来源决定失败策略:手动连接快速报错;开机恢复允许后台重试 */
+typedef enum {
+    CONNECT_ORIGIN_MANUAL = 0,
+    CONNECT_ORIGIN_BOOT,
+    CONNECT_ORIGIN_RECONNECT,
+} connect_origin_t;
+
+static connect_origin_t s_connect_origin;  /* 当前/最近一次连接的来源 */
+static bool s_auto_reconnect;              /* 自动重连任务是否存活,全部访问均需持锁 */
 static bool s_switching;                   /* 是否正在"主动断开旧连接以切换网络" */
 static int  s_retries;                     /* 当前连接的重试计数 */
+static uint32_t s_connect_seq;             /* 连接代次:每次发起连接自增,
+                                            * 看护任务只处理自己那一代的结果 */
 static char s_pending_ssid[WIFI_MGR_AP_NAME_LEN];  /* 连接中的目标 SSID */
 static char s_pending_pass[WIFI_MGR_PASS_LEN];     /* 连接中的目标密码 */
+static char s_pending_user[WIFI_MGR_USER_LEN];     /* 连接中的企业认证用户名 */
+static bool s_pending_enterprise;                  /* 连接中的目标是否为企业网络 */
+static bool s_eap_enabled;                         /* EAP 客户端当前是否已启用 */
 static volatile bool s_scan_busy;          /* 扫描防重入标志 */
 
 /* ---------------- 2. 历史记录管理(NVS) ---------------- */
 
 #define HIST_NAMESPACE   "wifi"            /* NVS 命名空间 */
 #define HIST_KEY         "hist"            /* NVS 键名 */
-#define HIST_MAGIC       0x57494648u       /* blob 魔数 'WIFH',防读到脏数据 */
+#define HIST_MAGIC       0x57494832u       /* blob 魔数 'WIH2',防读到脏数据
+                                            * (v2:新增企业网络用户名/标志位,旧版 v1 数据按无效丢弃) */
 
 /* 历史记录 blob 格式:魔数 + 条数 + 条目数组 */
 typedef struct {
@@ -66,6 +80,8 @@ typedef struct {
     struct {
         char ssid[WIFI_MGR_AP_NAME_LEN];                   /* WiFi 名 */
         char pass[WIFI_MGR_PASS_LEN];                      /* WiFi 密码 */
+        char user[WIFI_MGR_USER_LEN];                      /* 企业认证用户名(个人网络为空) */
+        uint8_t enterprise;                                /* 1=企业网络(802.1X) */
     } entries[WIFI_MGR_HIST_MAX];                          /* 最多 5 条 */
 } wifi_hist_blob_t;
 
@@ -107,7 +123,8 @@ static void hist_load(void)
     esp_err_t err = nvs_get_blob(h, HIST_KEY, &s_hist, &len);
     nvs_close(h);
 
-    if (err != ESP_OK || s_hist.magic != HIST_MAGIC || s_hist.count > WIFI_MGR_HIST_MAX) {
+    if (err != ESP_OK || len != sizeof(s_hist) ||
+        s_hist.magic != HIST_MAGIC || s_hist.count > WIFI_MGR_HIST_MAX) {
         /* 读取失败/魔数不符/条数越界:一律按空历史处理,防止脏数据引发越界 */
         memset(&s_hist, 0, sizeof(s_hist));
         ESP_LOGW(TAG, "history load failed (err=%s), start with empty",
@@ -121,7 +138,8 @@ static void hist_load(void)
  * @brief 把某个 WiFi 提升到历史最前(无则插入,有则前移)。
  * @note  调用者必须已持有 s_lock;成功连接后才调用。
  */
-static void hist_touch_locked(const char *ssid, const char *pass)
+static esp_err_t hist_touch_locked(const char *ssid, const char *pass,
+                                   const char *user, bool enterprise)
 {
     wifi_hist_blob_t next;
     memset(&next, 0, sizeof(next));
@@ -131,6 +149,8 @@ static void hist_touch_locked(const char *ssid, const char *pass)
     /* 第一条放新记录(最近连接的在最前) */
     strlcpy(next.entries[0].ssid, ssid, sizeof(next.entries[0].ssid));
     strlcpy(next.entries[0].pass, pass ? pass : "", sizeof(next.entries[0].pass));
+    strlcpy(next.entries[0].user, user ? user : "", sizeof(next.entries[0].user));
+    next.entries[0].enterprise = enterprise ? 1 : 0;
     next.count = 1;
 
     /* 其余条目按原有顺序依次填入,跳过同名项(去重) */
@@ -138,27 +158,27 @@ static void hist_touch_locked(const char *ssid, const char *pass)
         if (strncmp(s_hist.entries[i].ssid, ssid, sizeof(s_hist.entries[i].ssid)) == 0) {
             continue;   /* 同名旧记录丢弃(新记录已在最前) */
         }
-        strlcpy(next.entries[next.count].ssid, s_hist.entries[i].ssid,
-                sizeof(next.entries[next.count].ssid));
-        strlcpy(next.entries[next.count].pass, s_hist.entries[i].pass,
-                sizeof(next.entries[next.count].pass));
+        next.entries[next.count] = s_hist.entries[i];   /* 整条复制,含用户名/企业标志 */
         next.count++;
     }
 
     s_hist = next;                      /* 整结构赋值:更新内存缓存 */
-    hist_save_locked();                 /* 立即落盘,掉电不丢 */
+    return hist_save_locked();          /* 立即落盘;失败必须让调用方知晓 */
 }
 
 /**
- * @brief 从历史记录中查找 WiFi,输出其密码。
+ * @brief 从历史记录中查找 WiFi,输出其密码与企业认证信息。
  * @return true 找到;false 不存在。
  * @note  调用者必须已持有 s_lock。
  */
-static bool hist_find_locked(const char *ssid, char *pass_out, size_t pass_cap)
+static bool hist_find_locked(const char *ssid, char *pass_out, size_t pass_cap,
+                             char *user_out, size_t user_cap, bool *enterprise_out)
 {
     for (int i = 0; i < s_hist.count; i++) {
         if (strncmp(s_hist.entries[i].ssid, ssid, sizeof(s_hist.entries[i].ssid)) == 0) {
             if (pass_out) strlcpy(pass_out, s_hist.entries[i].pass, pass_cap);
+            if (user_out) strlcpy(user_out, s_hist.entries[i].user, user_cap);
+            if (enterprise_out) *enterprise_out = (s_hist.entries[i].enterprise != 0);
             return true;
         }
     }
@@ -169,7 +189,7 @@ static bool hist_find_locked(const char *ssid, char *pass_out, size_t pass_cap)
  * @brief 从历史记录中删除一条。
  * @note  调用者必须已持有 s_lock。
  */
-static void hist_remove_locked(const char *ssid)
+static esp_err_t hist_remove_locked(const char *ssid)
 {
     wifi_hist_blob_t next;
     memset(&next, 0, sizeof(next));
@@ -183,7 +203,7 @@ static void hist_remove_locked(const char *ssid)
         next.count++;
     }
     s_hist = next;
-    hist_save_locked();
+    return hist_save_locked();
 }
 
 /* ---------------- 3. 事件回调:状态机推进 ---------------- */
@@ -199,7 +219,7 @@ static const char *reason_to_str(wifi_err_reason_t reason)
 {
     switch (reason) {
     case WIFI_REASON_NO_AP_FOUND:            return "未找到该 WiFi,请确认名称或信号范围";
-    case WIFI_REASON_AUTH_FAIL:              return "密码错误";
+    case WIFI_REASON_AUTH_FAIL:              return "认证失败:密码或账号错误";
     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "密码错误";
     case WIFI_REASON_HANDSHAKE_TIMEOUT:      return "路由器无响应(握手超时)";
     case WIFI_REASON_ASSOC_FAIL:             return "路由器拒绝了连接";
@@ -228,6 +248,40 @@ static bool reason_is_fatal(wifi_err_reason_t reason)
 }
 
 /**
+ * @brief 进入自动重连状态并创建唯一的后台重连任务。
+ * @note  调用者必须已持有 s_lock。连接代次递增后,旧的超时任务会自动失效。
+ */
+static esp_err_t start_auto_reconnect_locked(const char *message)
+{
+    if (s_auto_reconnect) {
+        return ESP_OK;
+    }
+
+    s_state = WIFI_MGR_RECONNECTING;
+    s_connect_origin = CONNECT_ORIGIN_RECONNECT;
+    s_switching = false;
+    s_retries = 0;
+    s_ip[0] = '\0';
+    s_error = message;
+    s_auto_reconnect = true;
+
+    uint32_t seq = ++s_connect_seq;
+    /* 唤醒可能仍在等待本次连接结果的 watchdog;代次已变化,它只会退出 */
+    xEventGroupSetBits(s_evt, EVT_FAILED);
+
+    if (xTaskCreate(auto_reconnect_task, "wifi_rc", 4096,
+                    (void *)(uintptr_t)seq, 4, NULL) != pdPASS) {
+        s_auto_reconnect = false;
+        s_state = WIFI_MGR_FAILED;
+        s_error = "系统繁忙,无法启动自动重连";
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "auto reconnect scheduled for '%s'", s_pending_ssid);
+    return ESP_OK;
+}
+
+/**
  * @brief WiFi/IP 事件回调(在 esp_event 任务上下文执行)。
  * @note  回调内只做状态更新与重连决策,绝不阻塞;
  *        共享状态全部在 s_lock 保护下修改。
@@ -249,39 +303,37 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
              * 状态保持 CONNECTING,由 wait 任务继续看护结果 */
             s_switching = false;
             esp_wifi_connect();
-        } else if (s_connect_pending) {
-            /* ---- 用户主动连接过程中断开 ----
-             * 致命错误(密码错/找不到)立即失败;
-             * 瞬时错误重试,超过上限才失败 */
-            if (reason_is_fatal(ev->reason)) {
+        } else if (s_state == WIFI_MGR_CONNECTING) {
+            /* ---- 主动连接过程中断开 ----
+             * 开机恢复时 NO_AP_FOUND 往往是路由器尚未就绪,转入后台重连;
+             * 手动连接的密码/认证错误仍立即失败,避免无意义地反复认证 */
+            if (s_connect_origin == CONNECT_ORIGIN_BOOT &&
+                ev->reason == WIFI_REASON_NO_AP_FOUND) {
+                start_auto_reconnect_locked(reason_to_str(ev->reason));
+            } else if (reason_is_fatal(ev->reason)) {
                 s_error = reason_to_str(ev->reason);
-                s_connect_pending = false;
                 s_state = WIFI_MGR_FAILED;
+                s_ip[0] = '\0';
                 xEventGroupSetBits(s_evt, EVT_FAILED);   /* 唤醒 wait 任务 */
                 ESP_LOGW(TAG, "connect fatal: %s", s_error);
             } else if (++s_retries < WIFI_MGR_MAX_RETRIES) {
                 esp_wifi_connect();                     /* 瞬时错误:重试 */
                 ESP_LOGW(TAG, "connect retry %d/%d (reason %d)",
                          s_retries, WIFI_MGR_MAX_RETRIES, (int)ev->reason);
+            } else if (s_connect_origin == CONNECT_ORIGIN_BOOT) {
+                start_auto_reconnect_locked(reason_to_str(ev->reason));
             } else {
                 s_error = reason_to_str(ev->reason);
-                s_connect_pending = false;
                 s_state = WIFI_MGR_FAILED;
+                s_ip[0] = '\0';
                 xEventGroupSetBits(s_evt, EVT_FAILED);
                 ESP_LOGW(TAG, "connect gave up: %s", s_error);
             }
         } else if (s_state == WIFI_MGR_CONNECTED) {
-            /* ---- 已连接后意外断开:启动自动重连 ----
-             * 状态先置 FAILED 让前端立刻感知,后台默默重连,
-             * 重连成功(GOT_IP)后状态自然恢复 CONNECTED */
-            s_state = WIFI_MGR_FAILED;
-            s_error = "网络已断开,正在自动重连…";
-            if (!s_auto_reconnect) {
-                s_auto_reconnect = true;    /* 防止重复创建任务 */
-                xTaskCreate(auto_reconnect_task, "wifi_rc", 4096, NULL, 4, NULL);
-            }
+            /* ---- 已连接后意外断开:后台重连,UI 显示 RECONNECTING ---- */
+            start_auto_reconnect_locked("网络已断开,正在自动重连…");
         }
-        /* 其余状态(如 IDLE 下的事件)无需处理 */
+        /* RECONNECTING 下的后续断开由常驻重连任务按周期处理 */
 
         xSemaphoreGive(s_lock);                     /* 退出临界区 */
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -293,15 +345,20 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_retries = 0;                              /* 清重试计数 */
         s_auto_reconnect = false;                   /* 停止自动重连 */
         s_switching = false;                        /* 切网流程已结束 */
-        s_connect_pending = false;                  /* 结束连接流程 */
         s_state = WIFI_MGR_CONNECTED;               /* 状态:已连接 */
+        strlcpy(s_ssid, s_pending_ssid, sizeof(s_ssid));
         esp_ip4addr_ntoa(&ev->ip_info.ip, s_ip, sizeof(s_ip));
         /* ↑ 把 IP 结构转成 "192.168.x.x" 字符串,前端展示。
          *   IDF 5.4 起该函数签名变为 (addr, buf, buflen):
          *   调用方提供缓冲,不再返回内部静态区(线程更安全) */
 
         /* 连接成功 → 写入历史记录(去重、置顶、持久化) */
-        hist_touch_locked(s_pending_ssid, s_pending_pass);
+        esp_err_t hist_err = hist_touch_locked(s_pending_ssid, s_pending_pass,
+                                               s_pending_user, s_pending_enterprise);
+        if (hist_err != ESP_OK) {
+            /* 不阻断已建立的网络连接,但必须暴露"重启后可能丢失历史"的问题 */
+            ESP_LOGW(TAG, "history save failed: %s", esp_err_to_name(hist_err));
+        }
 
         xEventGroupSetBits(s_evt, EVT_CONNECTED);    /* 唤醒 wait 任务 */
         xSemaphoreGive(s_lock);
@@ -320,7 +377,10 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
  */
 static void wait_connection(void *arg)
 {
-    (void)arg;
+    /* 连接代次由 connect_locked 通过 arg 传入:只有"自己这一代"的看护任务
+     * 才允许判超时,避免旧任务把后来发起的新连接误判/误断开 */
+    uint32_t my_seq = (uint32_t)(uintptr_t)arg;
+
     EventBits_t bits = xEventGroupWaitBits(s_evt, EVT_CONNECTED | EVT_FAILED,
                                            pdTRUE, pdFALSE,
                                            pdMS_TO_TICKS(WIFI_MGR_CONNECT_TIMEOUT_S * 1000));
@@ -329,14 +389,20 @@ static void wait_connection(void *arg)
     /* ↑ 等待任一结果位,最多等 20 秒 */
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_connect_pending && !(bits & (EVT_CONNECTED | EVT_FAILED))) {
-        /* 超时:事件位没等到且仍在连接中 → 判定失败 */
-        s_connect_pending = false;
-        s_switching = false;        /* 切网标志一并复位,避免影响下次断开事件 */
-        s_state = WIFI_MGR_FAILED;
-        s_error = "连接超时,请检查路由器状态后重试";
-        esp_wifi_disconnect();      /* 停止底层连接动作,回到干净状态 */
-        ESP_LOGW(TAG, "connect timeout after %ds", WIFI_MGR_CONNECT_TIMEOUT_S);
+    if (s_state == WIFI_MGR_CONNECTING && s_connect_seq == my_seq &&
+        !(bits & (EVT_CONNECTED | EVT_FAILED))) {
+        /* 超时:事件位没等到、代次仍是自己、且仍在连接中 */
+        esp_wifi_disconnect();      /* 停止底层连接动作,后续断开事件不会误判 */
+        if (s_connect_origin == CONNECT_ORIGIN_BOOT) {
+            /* 开机时路由器可能尚未就绪,恢复任务不能因为一次超时就永久停止 */
+            start_auto_reconnect_locked("首次连接超时,正在后台重试…");
+        } else {
+            s_switching = false;
+            s_state = WIFI_MGR_FAILED;
+            s_ip[0] = '\0';
+            s_error = "连接超时,请检查路由器状态后重试";
+            ESP_LOGW(TAG, "connect timeout after %ds", WIFI_MGR_CONNECT_TIMEOUT_S);
+        }
     }
     xSemaphoreGive(s_lock);
     vTaskDelete(NULL);   /* 任务自杀:本任务仅执行一次 */
@@ -348,27 +414,50 @@ static void wait_connection(void *arg)
  */
 static void auto_reconnect_task(void *arg)
 {
-    (void)arg;
+    const uint32_t my_seq = (uint32_t)(uintptr_t)arg;
     ESP_LOGI(TAG, "auto reconnect loop started");
 
-    while (s_auto_reconnect) {
+    for (;;) {
         vTaskDelay(pdMS_TO_TICKS(5000));   /* 间隔 5 秒,避免高频打路由器 */
 
-        if (!s_auto_reconnect) break;      /* 期间可能已连上/被新连接打断 */
-
-        /* 锁内取目标 SSID 快照:避免与新连接并发修改字符串 */
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (!s_auto_reconnect || s_state != WIFI_MGR_RECONNECTING ||
+            s_connect_seq != my_seq) {
+            /* 已连上,或用户发起了新连接:本任务不得再操作新的 STA 配置 */
+            xSemaphoreGive(s_lock);
+            break;
+        }
+
         char ssid[WIFI_MGR_AP_NAME_LEN];
         strlcpy(ssid, s_pending_ssid, sizeof(ssid));
+        /* 与 connect_locked() 共用同一把锁,避免旧重连任务和新连接交叉调用驱动 */
+        esp_err_t err = esp_wifi_connect();
         xSemaphoreGive(s_lock);
 
-        ESP_LOGI(TAG, "auto reconnect attempt -> %s", ssid);
-        esp_wifi_connect();                /* 使用当前保存的配置重连 */
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "auto reconnect attempt -> %s failed: %s",
+                     ssid, esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "auto reconnect attempt -> %s", ssid);
+        }
     }
     vTaskDelete(NULL);
 }
 
 /* ---------------- 5. 扫描实现 ---------------- */
+
+/**
+ * @brief 判断认证方式是否属于企业级(802.1X)网络。
+ *        这类网络没有共享密码,必须提供用户名+密码(EAP)才能连接。
+ */
+static bool authmode_is_enterprise(wifi_auth_mode_t mode)
+{
+    return mode == WIFI_AUTH_WPA2_ENTERPRISE ||   /* WPA2 企业版(最常见) */
+           mode == WIFI_AUTH_WPA3_ENTERPRISE ||   /* WPA3 企业版 */
+           mode == WIFI_AUTH_WPA2_WPA3_ENTERPRISE ||
+           mode == WIFI_AUTH_WPA_ENTERPRISE ||
+           mode == WIFI_AUTH_WPA3_ENT_192;
+}
 
 /**
  * @brief 扫描结果比较函数(qsort 用):信号强(RSSI 大)的排前面。
@@ -394,6 +483,17 @@ esp_err_t wifi_mgr_scan(wifi_mgr_ap_t *aps, int max, int *count)
         /* 上一次扫描未完成:直接拒绝,前端会提示"请稍后再试" */
         return ESP_ERR_INVALID_STATE;
     }
+
+    /* 连接过程中禁止扫描:主动扫描会占用射频 2~4 秒,
+     * 可能打断握手(尤其企业 802.1X)导致连接超时 */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool connecting_now = (s_state == WIFI_MGR_CONNECTING ||
+                           s_state == WIFI_MGR_RECONNECTING);
+    xSemaphoreGive(s_lock);
+    if (connecting_now) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     s_scan_busy = true;
 
     /* 原始扫描记录用静态数组:避免大数组(约 60*172B≈10KB)压在任务栈上 */
@@ -451,8 +551,9 @@ esp_err_t wifi_mgr_scan(wifi_mgr_ap_t *aps, int max, int *count)
         if (dup) continue;   /* 同名已收录(驱动一般按信号排序,先到者强) */
 
         strlcpy(aps[out].ssid, (const char *)r->ssid, sizeof(aps[out].ssid));
-        aps[out].rssi   = r->rssi;
-        aps[out].secure = (r->authmode != WIFI_AUTH_OPEN);  /* 非开放即加密 */
+        aps[out].rssi       = r->rssi;
+        aps[out].secure     = (r->authmode != WIFI_AUTH_OPEN);  /* 非开放即加密 */
+        aps[out].enterprise = authmode_is_enterprise(r->authmode);
         out++;
     }
     *count = out;
@@ -468,13 +569,55 @@ esp_err_t wifi_mgr_scan(wifi_mgr_ap_t *aps, int max, int *count)
 /* ---------------- 6. 对外接口实现 ---------------- */
 
 /**
- * @brief 发起连接(用户密码版与历史密码版共用的内部实现)。
+ * @brief 配置并启用企业级认证(PEAP + MSCHAPv2)。
+ *        使用企业网络最通用的组合:只需用户名/密码,不需要服务器证书,
+ *        连公司 WiFi 这类"账号+密码"的 802.1X 网络可直接使用。
+ * @note  调用者必须已持有 s_lock,且已把目标 SSID 写入 STA 配置。
+ */
+static esp_err_t eap_apply_locked(const char *user, const char *pass)
+{
+    esp_err_t err;
+
+    /* identity 与 username 都用企业账号:PEAP 外层身份与内层身份一致,
+     * 这是大多数公司网络(如 AD 域认证)的通用做法 */
+    err = esp_eap_client_set_identity((const unsigned char *)user, strlen(user));
+    if (err == ESP_OK) {
+        err = esp_eap_client_set_username((const unsigned char *)user, strlen(user));
+    }
+    if (err == ESP_OK) {
+        err = esp_eap_client_set_password((const unsigned char *)pass, strlen(pass));
+    }
+    if (err == ESP_OK) {
+        /* 企业 WiFi 最常用 PEAP;内层认证 Microsoft 服务器多为 MSCHAPv2,
+         * 驱动在 PEAP 下默认走 MSCHAPv2,无需额外指定 phase2 */
+        err = esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP);
+    }
+    if (err == ESP_OK) {
+        err = esp_wifi_sta_enterprise_enable();
+    }
+    if (err == ESP_OK) {
+        s_eap_enabled = true;
+    }
+    return err;
+}
+
+/**
+ * @brief 发起连接(个人密码版 / 企业用户名版 / 历史记录版共用的内部实现)。
+ * @param ssid       WiFi 名称
+ * @param pass       密码(企业网络为认证密码)
+ * @param user       企业认证用户名(个人网络传 NULL)
+ * @param enterprise 是否企业级网络(802.1X)
+ * @param origin     手动连接或开机恢复,决定临时失败后的重试策略
  * @note  调用者必须已持有 s_lock。
  */
-static esp_err_t connect_locked(const char *ssid, const char *pass)
+static esp_err_t connect_locked(const char *ssid, const char *pass,
+                                const char *user, bool enterprise,
+                                connect_origin_t origin)
 {
-    if (s_connect_pending) {
-        /* 已有连接在进行中:拒绝新请求,保证状态机不被并发请求打乱 */
+    const char *user_str = user ? user : "";
+
+    if (s_state == WIFI_MGR_CONNECTING) {
+        /* 已有连接在进行中:拒绝新请求;RECONNECTING 允许用户手动切换网络 */
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -484,10 +627,12 @@ static esp_err_t connect_locked(const char *ssid, const char *pass)
      * CONNECTING,于是 20 秒后被判"超时失败"——实际链路仍在线,
      * 出现"页面显示失败但手机还能上网"的错乱;更严重的是状态离开
      * CONNECTED 后,后续意外断开不会再触发自动重连。
-     * 因此 SSID 与密码都一致时直接短路,保持 CONNECTED 不动 */
+     * 因此 SSID、密码、认证方式都一致时直接短路,保持 CONNECTED 不动 */
     if (s_state == WIFI_MGR_CONNECTED &&
+        s_pending_enterprise == enterprise &&
         strncmp(s_pending_ssid, ssid, sizeof(s_pending_ssid)) == 0 &&
-        strncmp(s_pending_pass, pass ? pass : "", sizeof(s_pending_pass)) == 0) {
+        strncmp(s_pending_pass, pass ? pass : "", sizeof(s_pending_pass)) == 0 &&
+        strncmp(s_pending_user, user_str, sizeof(s_pending_user)) == 0) {
         ESP_LOGI(TAG, "already connected to '%s', skip reconnect", ssid);
         return ESP_OK;
     }
@@ -499,24 +644,43 @@ static esp_err_t connect_locked(const char *ssid, const char *pass)
     /* ---- 保存目标与密码(供事件回调/重连任务使用)---- */
     strlcpy(s_pending_ssid, ssid, sizeof(s_pending_ssid));
     strlcpy(s_pending_pass, pass ? pass : "", sizeof(s_pending_pass));
+    strlcpy(s_pending_user, user_str, sizeof(s_pending_user));
+    s_pending_enterprise = enterprise;
+    s_connect_origin = origin;
     strlcpy(s_ssid, ssid, sizeof(s_ssid));   /* 前端状态可显示"正在连接 xxx" */
+    s_ip[0] = '\0';                          /* 新连接未获得 IP,不能展示旧地址 */
+
+    /* ---- 切回个人网络时关闭 EAP,清除残留的 802.1X 配置 ---- */
+    if (!enterprise && s_eap_enabled) {
+        esp_wifi_sta_enterprise_disable();
+        s_eap_enabled = false;
+    }
 
     /* ---- 应用 STA 配置并连接 ---- */
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));                        /* 必须清零,避免残留配置 */
     strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
-    if (pass && pass[0]) {
+    if (!enterprise && pass && pass[0]) {
         strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
     }
-    /* ↑ 密码为空 → 按开放网络处理(ESP 要求开放网络密码留空) */
+    /* ↑ 个人网络密码为空 → 按开放网络处理(ESP 要求开放网络密码留空);
+     *   企业网络的密码由 EAP 客户端管理,STA 配置里必须留空 */
 
     s_auto_reconnect = false;   /* 新连接取代旧的自动重连(其任务会自行退出) */
     s_retries = 0;              /* 重试计数清零 */
     s_error = NULL;             /* 清除旧错误 */
+    /* 推进连接代次并清掉上一次遗留的结果位:自动重连成功的 GOT_IP 也会置位,
+     * 但没有看护任务去消费,残留会让本次看护任务"立刻返回",失去超时保护。
+     * 必须在真正下发驱动动作之前清,避免漏掉本次连接的早期事件 */
+    uint32_t seq = ++s_connect_seq;
+    xEventGroupClearBits(s_evt, EVT_CONNECTED | EVT_FAILED);
     s_state = WIFI_MGR_CONNECTING;   /* 状态机:进入连接中 */
-    s_connect_pending = true;
 
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err == ESP_OK && enterprise) {
+        /* 企业网络:配置 EAP 凭据并启用 802.1X(必须在 connect 之前) */
+        err = eap_apply_locked(user_str, pass ? pass : "");
+    }
     if (err == ESP_OK) {
         if (was_connected) {
             /* 切网:先断开旧连接,真正的 esp_wifi_connect() 由断开事件发起
@@ -530,17 +694,18 @@ static esp_err_t connect_locked(const char *ssid, const char *pass)
     if (err != ESP_OK) {
         /* 底层连接动作都失败:立即回滚状态并报告 */
         s_switching = false;
-        s_connect_pending = false;
         s_state = WIFI_MGR_FAILED;
-        s_error = "WiFi 驱动繁忙,请稍后再试";
+        s_error = enterprise ? "企业认证配置失败,请检查账号密码" : "WiFi 驱动繁忙,请稍后再试";
         ESP_LOGE(TAG, "connect start failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    /* ---- 启动看护任务:20 秒内没有结果就判超时失败 ---- */
-    if (xTaskCreate(wait_connection, "wifi_wait", 4096, NULL, 5, NULL) != pdPASS) {
+    /* ---- 启动看护任务:20 秒内没有结果就判超时失败 ----
+     * 连接代次作为参数传入,看护任务只处理自己这一代的结果 */
+    if (xTaskCreate(wait_connection, "wifi_wait", 4096,
+                    (void *)(uintptr_t)seq, 5, NULL) != pdPASS) {
         /* 任务创建失败(内存不足):主动回滚,避免状态永远卡在 CONNECTING */
-        s_connect_pending = false;
+        s_switching = false;
         s_state = WIFI_MGR_FAILED;
         s_error = "系统繁忙,请稍后再试";
         ESP_LOGE(TAG, "wait task create failed");
@@ -558,7 +723,26 @@ esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);   /* 进入临界区 */
-    esp_err_t err = connect_locked(ssid, password);
+    esp_err_t err = connect_locked(ssid, password, NULL, false, CONNECT_ORIGIN_MANUAL);
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t wifi_mgr_connect_enterprise(const char *ssid, const char *username,
+                                      const char *password)
+{
+    if (ssid == NULL || ssid[0] == '\0' ||
+        username == NULL || username[0] == '\0' ||
+        password == NULL || password[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;   /* 企业网络必须提供 SSID + 用户名 + 密码 */
+    }
+    if (strlen(username) >= WIFI_MGR_USER_LEN ||
+        strlen(password) >= WIFI_MGR_PASS_LEN) {
+        return ESP_ERR_INVALID_ARG;   /* 超长凭据拒绝,避免静默截断 */
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = connect_locked(ssid, password, username, true, CONNECT_ORIGIN_MANUAL);
     xSemaphoreGive(s_lock);
     return err;
 }
@@ -571,11 +755,15 @@ esp_err_t wifi_mgr_connect_saved(const char *ssid)
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     char pass[WIFI_MGR_PASS_LEN];
+    char user[WIFI_MGR_USER_LEN];
+    bool enterprise = false;
     esp_err_t err;
-    if (!hist_find_locked(ssid, pass, sizeof(pass))) {
+    if (!hist_find_locked(ssid, pass, sizeof(pass), user, sizeof(user), &enterprise)) {
         err = ESP_ERR_NOT_FOUND;   /* 历史中无此 WiFi(可能已被删除) */
     } else {
-        err = connect_locked(ssid, pass);   /* 用保存的密码走正常连接流程 */
+        /* 用保存的凭据走正常连接流程(企业网络会带上用户名) */
+        err = connect_locked(ssid, pass, enterprise ? user : NULL, enterprise,
+                             CONNECT_ORIGIN_MANUAL);
     }
     xSemaphoreGive(s_lock);
     return err;
@@ -588,10 +776,14 @@ esp_err_t wifi_mgr_forget(const char *ssid)
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    hist_remove_locked(ssid);   /* 不存在也幂等(空操作) */
+    esp_err_t err = hist_remove_locked(ssid);   /* 不存在也幂等(空操作) */
     xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "forgot '%s'", ssid);
-    return ESP_OK;
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "forgot '%s'", ssid);
+    } else {
+        ESP_LOGW(TAG, "forget '%s' save failed: %s", ssid, esp_err_to_name(err));
+    }
+    return err;
 }
 
 esp_err_t wifi_mgr_status_get(wifi_mgr_status_t *out)
@@ -606,7 +798,11 @@ esp_err_t wifi_mgr_status_get(wifi_mgr_status_t *out)
     out->state = s_state;
     strlcpy(out->ssid, s_ssid, sizeof(out->ssid));
     strlcpy(out->ip, s_ip, sizeof(out->ip));
-    out->error = s_error;   /* 指向静态字符串,锁释放后依然有效 */
+    if (s_error) {
+        /* 锁内把错误文案拷进快照:出锁后即使 s_error 指向的静态缓冲
+         * 被下一次失败改写,HTTP 层拿到的也是完整一致的文本 */
+        strlcpy(out->error, s_error, sizeof(out->error));
+    }
     out->saved_count = s_hist.count;
     for (int i = 0; i < s_hist.count; i++) {
         strlcpy(out->saved[i], s_hist.entries[i].ssid, sizeof(out->saved[i]));
@@ -622,7 +818,9 @@ esp_err_t wifi_mgr_status_get(wifi_mgr_status_t *out)
 esp_err_t wifi_mgr_init(void)
 {
     /* ---- 1. 初始化底层网络组件 ---- */
+    // esp_netif_init()：初始化 TCP/IP 协议栈（lwIP）与 esp_netif 网络接口抽象层
     ESP_ERROR_CHECK(esp_netif_init());           /* esp_netif 全局初始化 */
+    // esp_event_loop_create_default()：创建系统默认事件循环，后续 Wi-Fi 状态变化、获取 IP 等事件都会投递到这里并触发回调。
     ESP_ERROR_CHECK(esp_event_loop_create_default()); /* 默认事件循环(事件回调的载体) */
 
     /* ---- 2. 创建 AP 与 STA 两个网络接口(双模并存)---- */
@@ -630,9 +828,11 @@ esp_err_t wifi_mgr_init(void)
     s_sta_netif = esp_netif_create_default_wifi_sta();  /* 站点接口 */
 
     /* ---- 3. 初始化 WiFi 底层并用事件组/锁 ---- */
+    // WIFI_INIT_CONFIG_DEFAULT() 填充 Wi-Fi 驱动默认配置（DMA、缓冲区、任务优先级等），随后调用 esp_wifi_init() 初始化 Wi-Fi 驱动。
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
 
+    // s_evt（事件组）用于等待连接成功/失败等异步结果；s_lock（互斥锁）用于保护连接状态和 connect_locked() 等共享数据/状态机操作。
     s_evt  = xEventGroupCreate();               /* 连接结果事件组 */
     s_lock = xSemaphoreCreateMutex();           /* 状态互斥锁 */
 
@@ -652,6 +852,8 @@ esp_err_t wifi_mgr_init(void)
     wifi_config_t sta = {0};
 
     /* ---- 7. 启动 AP+STA 双模 ---- */
+    //顺序很关键：先设模式为 WIFI_MODE_APSTA，再分别写入 WIFI_IF_AP 和 WIFI_IF_STA 的配置，最后 esp_wifi_start() 真正启动 Wi-Fi 硬件和协议栈。
+    // 注意：AP+STA 共用同一套射频信道（在 ESP32 上常见规则是 STA 连上路由器后，AP 的工作信道会跟随 STA 所在信道调整）
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
@@ -692,9 +894,11 @@ esp_err_t wifi_mgr_init(void)
         /* 上电自动恢复联网(需求:历史 WiFi 存在则尝试连接) */
         const char *ssid = s_hist.entries[0].ssid;
         const char *pass = s_hist.entries[0].pass;
-        ESP_LOGI(TAG, "auto connect to last known '%s'", ssid);
+        bool ent = (s_hist.entries[0].enterprise != 0);
+        ESP_LOGI(TAG, "auto connect to last known '%s'%s", ssid, ent ? " (enterprise)" : "");
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        esp_err_t err = connect_locked(ssid, pass);
+        esp_err_t err = connect_locked(ssid, pass, ent ? s_hist.entries[0].user : NULL,
+                                       ent, CONNECT_ORIGIN_BOOT);
         xSemaphoreGive(s_lock);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "auto connect rejected: %s", esp_err_to_name(err));
