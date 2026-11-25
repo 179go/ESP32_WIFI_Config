@@ -41,6 +41,10 @@
 #include "wifi_mgr.h"            /* WiFi 管理模块 */
 #include "web_portal.h"          /* 配网门户模块 */
 #include "net_check.h"           /* 外网连通性巡检模块 */
+#include "device_config.h"       /* 设备身份、MQTT 与上下限配置 */
+#include "time_service.h"        /* SNTP 与采样时间 */
+#include "power_monitor.h"       /* 独立功率采样任务 */
+#include "mqtt_service.h"        /* MQTT 最新样本上报 */
 
 static const char *TAG = "main";   /* 本文件日志标签 */
 
@@ -81,7 +85,7 @@ void app_main(void)
     /* ================= 1. 业务串口 ================= */
     /* UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显。
      * 该模块独立于配网业务,放在最前面,后续模块失败也能串口报错 */
-    // ESP_ERROR_CHECK(uart_bus_init()); // 串口初始化函数返回类型必须是 esp_err_t，如果错误会打印信息，然后esp重启
+    ESP_ERROR_CHECK(uart_bus_init()); // 串口初始化函数返回类型必须是 esp_err_t，如果错误会打印信息，然后esp重启
 
     /* ================= 2. NVS 存储 ================= */
     /* NVS 用于保存历史 WiFi 列表(最多 5 条,含密码),必须最先初始化。
@@ -100,10 +104,15 @@ void app_main(void)
         ESP_ERROR_CHECK(err);                 /* 其他错误直接致命 */
     }
 
-    /* ================= 3. SPIFFS(配网页面) ================= */
+    /* ================= 3. 设备配置与独立采样 ================= */
+    /* 采样任务不等待 Wi-Fi/MQTT;当前为软件模拟源,后续只替换采样来源 */
+    ESP_ERROR_CHECK(device_config_init());
+    ESP_ERROR_CHECK(power_monitor_start());
+
+    /* ================= 4. SPIFFS(配网页面) ================= */
     spiffs_mount_or_die();
 
-    /* ================= 4. WiFi(AP+STA+NAPT+历史自动连接) ================= */
+    /* ================= 5. WiFi(AP+STA+NAPT+历史自动连接) ================= */
     /* wifi_mgr_init 内部完成:
      *   - 热点 ESP32S3-Setup 上线(永远在线);
      *   - STA 空配置待命;
@@ -111,14 +120,16 @@ void app_main(void)
      *   - 开启 NAPT,热点用户可借 ESP 上网 */
     ESP_ERROR_CHECK(wifi_mgr_init());
 
-    /* ================= 5. HTTP 配网门户 ================= */
+    /* ================= 6. 时间、MQTT 与 HTTP 服务 ================= */
+    ESP_ERROR_CHECK(time_service_init());
+    ESP_ERROR_CHECK(mqtt_service_init());
     ESP_ERROR_CHECK(web_portal_start());
 
-    /* ================= 6. 外网连通性巡检 ================= */
+    /* ================= 7. 外网连通性巡检 ================= */
     /* 每 30 秒探测一次外网,printf 输出成功/失败,常驻后台任务 */
     ESP_ERROR_CHECK(net_check_start());
 
-    /* ================= 7. 启动横幅 ================= */
+    /* ================= 8. 启动横幅 ================= */
     /* 纯内容输出,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
      * console 当前双通道输出(USB1=UART0, USB2=USB-Serial-JTAG),两边均可见 */
     ESP_LOGI(TAG, "setup portal ready at http://192.168.4.1");
