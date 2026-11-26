@@ -40,7 +40,7 @@ extern "C" {
 
 /* ---------------- 常量配置 ---------------- */
 
-#define WIFI_MGR_AP_SSID       "ESP32S3-Setup"  /* 热点名称(配网入口) */
+#define WIFI_MGR_AP_SSID       "ESP32S3-Setup"  /* 热点前缀,实际名称追加 12 位 MAC */
 #define WIFI_MGR_AP_CHANNEL    1                /* 热点信道 */
 #define WIFI_MGR_AP_MAX_CONN   4                /* 热点最大接入数 */
 #define WIFI_MGR_HIST_MAX      5                /* 历史 WiFi 最多保存条数 */
@@ -88,6 +88,9 @@ typedef struct {
  * @return ESP_OK 成功。
  */
 esp_err_t wifi_mgr_init(void);
+
+/** 获取带唯一 MAC 后缀的实际 AP 名称,例如 ESP32S3-Setup-A4CF12E89A10。 */
+const char *wifi_mgr_ap_ssid_get(void);
 
 /**
  * @brief 扫描周边 WiFi(阻塞 2~4 秒,内部防重入)。

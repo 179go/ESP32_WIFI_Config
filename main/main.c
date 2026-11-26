@@ -140,7 +140,7 @@ void app_main(void)
            " AP : %s (http://192.168.4.1)\n"
            " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200\n"
            "========================================\n\n",
-           WIFI_MGR_AP_SSID);
+           wifi_mgr_ap_ssid_get());
 
     printf(" Open OCD exame\n");
 }

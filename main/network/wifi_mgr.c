@@ -19,6 +19,7 @@
 #include "freertos/task.h"       /* 任务 API:xTaskCreate/vTaskDelete */
 #include "freertos/event_groups.h" /* 事件组:连接结果同步 */
 #include "esp_log.h"             /* 日志宏 */
+#include "esp_mac.h"             /* esp_read_mac:生成唯一 AP 后缀 */
 #include "esp_wifi.h"            /* WiFi 驱动 API */
 #include "esp_eap_client.h"      /* 企业级认证(802.1X)EAP 客户端 API */
 #include "esp_event.h"           /* 事件循环 API */
@@ -38,6 +39,7 @@ static const char *TAG = "wifi_mgr";   /* 日志标签 */
 static EventGroupHandle_t s_evt;          /* 连接结果事件组 */
 static esp_netif_t *s_ap_netif;           /* 热点网络接口(用于 NAPT/DNS) */
 static esp_netif_t *s_sta_netif;          /* 站点网络接口(用于取 IP) */
+static char s_ap_ssid[WIFI_MGR_AP_NAME_LEN]; /* 实际 AP 名称:前缀+完整 MAC */
 
 static SemaphoreHandle_t s_lock;          /* 状态互斥锁:保护下方所有 s_ 变量 */
 
@@ -811,6 +813,11 @@ esp_err_t wifi_mgr_status_get(wifi_mgr_status_t *out)
     return ESP_OK;
 }
 
+const char *wifi_mgr_ap_ssid_get(void)
+{
+    return s_ap_ssid;
+}
+
 /**
  * @brief WiFi 管理模块初始化:网络栈、AP+STA、事件、NAPT、历史加载。
  *        上电时若历史非空,自动用最近一条记录发起连接。
@@ -840,9 +847,16 @@ esp_err_t wifi_mgr_init(void)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
 
-    /* ---- 5. 配置热点:固定名称,开放网络(密码在配网页面上输,不在热点上)---- */
+    /* ---- 5. 配置热点:固定前缀 + 12 位 STA MAC,开放网络 ----
+     * 与 device_config 的 device_id 使用同一个 MAC,便于热点和 MQTT 数据对应。
+     * 例:ESP32S3-Setup-A4CF12E89A10,总长度 26 字节,小于 SSID 上限。 */
+    uint8_t mac[6];
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), "%s-%02X%02X%02X%02X%02X%02X",
+             WIFI_MGR_AP_SSID, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
     wifi_config_t ap = {0};
-    strlcpy((char *)ap.ap.ssid, WIFI_MGR_AP_SSID, sizeof(ap.ap.ssid));
+    strlcpy((char *)ap.ap.ssid, s_ap_ssid, sizeof(ap.ap.ssid));
     ap.ap.ssid_len      = strlen((char *)ap.ap.ssid);  /* 明确指定长度,避免按 \0 截断 */
     ap.ap.channel       = WIFI_MGR_AP_CHANNEL;         /* 信道 1 */
     ap.ap.max_connection = WIFI_MGR_AP_MAX_CONN;       /* 最多 4 台手机 */
@@ -905,6 +919,6 @@ esp_err_t wifi_mgr_init(void)
         }
     }
 
-    ESP_LOGI(TAG, "initialized: AP='%s' always on, STA+NAPT ready", WIFI_MGR_AP_SSID);
+    ESP_LOGI(TAG, "initialized: AP='%s' always on, STA+NAPT ready", s_ap_ssid);
     return ESP_OK;
 }

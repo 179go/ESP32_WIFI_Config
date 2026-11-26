@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-ESP32-S3 firmware built with ESP-IDF. The device keeps an open setup AP (`ESP32S3-Setup`) online while its STA interface connects to a user's router. A browser portal configures personal or WPA2/WPA3-Enterprise Wi-Fi, and NAPT can share the STA connection with AP clients. The existing build was generated with ESP-IDF 5.5.6.
+ESP32-S3 firmware built with ESP-IDF. The device keeps an open setup AP (`ESP32S3-Setup-<12-digit MAC>`) online while its STA interface connects to a user's router. A browser portal configures personal or WPA2/WPA3-Enterprise Wi-Fi, and NAPT can share the STA connection with AP clients. The existing build was generated with ESP-IDF 5.5.6.
 
 The real entry point is `main/main.c`; much of `README.md` is still the inherited Hello World template. Its USB/UART console section is applicable: logs use UART0 at 115200 baud, with USB Serial/JTAG as a secondary console.
 
@@ -29,7 +29,7 @@ Replace `COMx` with the actual port. USB1/CH343P is the usual UART0 flashing and
 
 There is no maintained automated test suite for the current application. `pytest_hello_world.py` is an inherited template whose tests expect `Hello world!`; it does not test this firmware and should not be treated as a passing/failing project check without rewriting it.
 
-Validation is currently hardware-based: connect to `ESP32S3-Setup`, open `http://192.168.4.1`, scan and connect to a network, then check status updates, saved-network reconnection, and the periodic `[NET]` console probe.
+Validation is currently hardware-based: connect to `ESP32S3-Setup-<12-digit MAC>`, open `http://192.168.4.1`, scan and connect to a network, then check status updates, saved-network reconnection, and the periodic `[NET]` console probe.
 
 ## Architecture
 
