@@ -490,6 +490,7 @@ function connectManual() {
 /* 一键重连历史 WiFi */
 function connectSaved(ssid) {
   if (connecting) { showBanner("正在连接中,请稍候"); return; }
+  if (scanning) return;          /* 前端防抖:扫描中直接忽略 */
 
   connecting = true;
   refreshButtons();

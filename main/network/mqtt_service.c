@@ -32,7 +32,7 @@
 
 static const char *TAG = "mqtt_service";
 static EventGroupHandle_t s_events;
-static SemaphoreHandle_t s_status_lock;
+static SemaphoreHandle_t s_status_lock; // 互斥锁保护 s_status和计数
 static mqtt_service_status_t s_status;
 static char s_telemetry_topic[MQTT_TOPIC_LEN];
 static char s_status_topic[MQTT_TOPIC_LEN];
@@ -95,8 +95,14 @@ static void network_event_handler(void *arg, esp_event_base_t base, int32_t id, 
     }
 }
 
+/*
+* @brief 发布最新功率样本到 MQTT Broker
+* @param client 已连接的 MQTT 客户端句柄
+* @return ESP_OK 成功, 否则返回错误码
+*/
 static esp_err_t publish_latest(esp_mqtt_client_handle_t client)
 {
+    // 判断是否有最新样本可用
     power_sample_t sample;
     esp_err_t err = power_monitor_get_latest(&sample);
     if (err != ESP_OK) {
@@ -330,12 +336,14 @@ esp_err_t mqtt_service_init(void)
         return ESP_OK;
     }
 
+    // 创建互斥锁和事件组
     s_status_lock = xSemaphoreCreateMutex();
     s_events = xEventGroupCreate();
     if (s_status_lock == NULL || s_events == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
+    // 组装 MQTT 主题和在线/离线负载
     snprintf(s_telemetry_topic, sizeof(s_telemetry_topic), "power/v1/%s/telemetry",
              device_config_get_device_id());
     snprintf(s_status_topic, sizeof(s_status_topic), "power/v1/%s/status",
@@ -345,6 +353,7 @@ esp_err_t mqtt_service_init(void)
     snprintf(s_offline_payload, sizeof(s_offline_payload),
              "{\"device_id\":\"%s\",\"online\":false}", device_config_get_device_id());
 
+    // 注册网络事件处理函数,以便在获得 IP 或 Wi-Fi 断开时更新状态。
     esp_err_t err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                network_event_handler, NULL);
     if (err == ESP_OK) {
@@ -355,12 +364,14 @@ esp_err_t mqtt_service_init(void)
         return err;
     }
 
+    // 检查当前 Wi-Fi 状态,如果已连接则设置 EVT_NETWORK_UP 事件位。
     wifi_mgr_status_t wifi_status;
     if (wifi_mgr_status_get(&wifi_status) == ESP_OK &&
         wifi_status.state == WIFI_MGR_CONNECTED) {
         xEventGroupSetBits(s_events, EVT_NETWORK_UP);
     }
 
+    // 创建 MQTT 服务任务
     if (xTaskCreate(mqtt_task, "mqtt_svc", MQTT_TASK_STACK, NULL,
                     MQTT_TASK_PRIORITY, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
