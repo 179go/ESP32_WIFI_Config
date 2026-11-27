@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 from powertest.device_store import DeviceStore
-from powertest.models import DeviceStatus, PowerSample
+from powertest.models import DeviceStatus, PowerSample, SampleBuffer
 
 
 class DeviceStoreTests(unittest.TestCase):
@@ -41,6 +41,19 @@ class DeviceStoreTests(unittest.TestCase):
         self.assertTrue(store.remove("PWR-001"))
         self.assertIsNone(store.get("PWR-001"))
         self.assertFalse(store.remove("PWR-001"))
+
+    def test_sample_buffer_stays_bounded_and_contiguous(self) -> None:
+        buffer = SampleBuffer(capacity=100)
+        for i in range(250):
+            buffer.append(float(i), float(i) * 2.0)
+
+        self.assertLessEqual(len(buffer), 100)
+        x_values, y_values = buffer.arrays()
+        self.assertEqual(len(x_values), len(buffer))
+        self.assertEqual(len(y_values), len(buffer))
+        self.assertEqual(buffer[-1], (249.0, 498.0))
+        # 左移后仍连续且严格递增，确认没有空洞或错位。
+        self.assertTrue((x_values[1:] > x_values[:-1]).all())
 
 
 if __name__ == "__main__":

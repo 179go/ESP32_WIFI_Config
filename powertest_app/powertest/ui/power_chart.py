@@ -141,8 +141,8 @@ class PowerChart(QGroupBox):
         for state in devices:
             if state.device_id not in self._curves:
                 curve = pg.PlotDataItem(connect="finite", name=state.device_id)
-                curve.setClipToView(True)
-                curve.setDownsampling(auto=True, method="peak")
+                curve.setClipToView(True) # 只绘制落在视窗内的点
+                curve.setDownsampling(auto=True, method="peak") # pyqtgraph 按像素宽度自动 peak 降采样
                 self._curves[state.device_id] = curve
                 self.chart.addItem(curve)
             curve = self._curves[state.device_id]
@@ -160,11 +160,8 @@ class PowerChart(QGroupBox):
                 state.sample_revision != self._rendered_revisions.get(state.device_id, -1)
             )
             if render_samples and revision_changed:
-                if state.points:
-                    x_values, y_values = zip(*state.points)
-                    curve.setData(x=x_values, y=y_values)
-                else:
-                    curve.setData(x=[], y=[])
+                x_values, y_values = state.points.arrays()
+                curve.setData(x=x_values, y=y_values)
                 self._rendered_revisions[state.device_id] = state.sample_revision
 
         if render_samples:

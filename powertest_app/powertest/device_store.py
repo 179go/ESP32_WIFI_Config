@@ -47,12 +47,12 @@ class DeviceStore:
         """应用一条功率样本，并追加曲线点。
 
         收到实时功率本身说明设备正在通信，因此同步把状态标记为在线。
-        历史点由 deque(maxlen=7200) 自动淘汰最旧数据。
+        历史点由固定容量的 SampleBuffer 自动淘汰最旧数据。
         """
         state, created = self._ensure(sample.device_id)
         state.online = True
         state.latest = sample
-        state.points.append((sample.timestamp, sample.power_w))
+        state.points.append(sample.timestamp, sample.power_w)
         state.sample_revision += 1
         return state, created
 

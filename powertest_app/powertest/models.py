@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
+
+import numpy as np
 
 
 @dataclass(slots=True)
@@ -47,13 +48,56 @@ class DeviceStatus:
     online: bool
 
 
+class SampleBuffer:
+    """定长预分配的功率采样缓冲，供曲线零拷贝绘制。
+
+    数据始终从下标 0 连续存放，因此 arrays() 返回的 ``_x[:_n]`` 视图中没有空洞，
+    可直接交给 pyqtgraph 的 setData 而无需 zip/复制（pyqtgraph 对 ndarray 只 .view()）。
+
+    不用环形缓冲：绕回后有效数据分成两段，每次绘制都要 np.concatenate（O(n) 复制），
+    反而抵消收益。这里满了就批量左移丢弃最旧的一批（C 级 memmove），摊还 O(1)，
+    历史深度在 capacity-batch ~ capacity 之间浮动。
+    """
+
+    def __init__(self, capacity: int = 7200) -> None:
+        self._x = np.empty(capacity, dtype=np.float64)
+        self._y = np.empty(capacity, dtype=np.float64)
+        self._cap = capacity
+        self._n = 0
+        self._batch = max(1, capacity // 8)
+
+    def append(self, t: float, p: float) -> None:
+        """追加一个采样；满了先左移丢最旧一批，再写入末尾。"""
+        if self._n == self._cap:
+            keep = self._n - self._batch
+            self._x[:keep] = self._x[self._batch:self._n]
+            self._y[:keep] = self._y[self._batch:self._n]
+            self._n = keep
+        self._x[self._n] = t
+        self._y[self._n] = p
+        self._n += 1
+
+    def arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """返回可直接喂给 setData 的连续视图（零拷贝）。"""
+        return self._x[:self._n], self._y[:self._n]
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, index: int) -> tuple[float, float]:
+        """支持 points[-1] 等索引访问，返回 (timestamp, power) 元组。"""
+        if index < 0:
+            index += self._n
+        return float(self._x[index]), float(self._y[index])
+
+
 @dataclass(slots=True)
 class DeviceState:
     """上位机为某块板卡维护的完整运行状态。
 
     该对象会随 MQTT 消息更新，因此与 PowerSample 不同，不设置为 frozen。
     color_index 在设备首次出现时分配，之后不因刷新、隐藏或选中而变化。
-    points 使用有最大长度的 deque，避免长时间运行时内存无限增长。
+    points 使用定长预分配的 SampleBuffer，避免长时间运行时内存无限增长。
     """
 
     device_id: str
@@ -63,6 +107,4 @@ class DeviceState:
     online: Optional[bool] = None  # True=在线，False=离线，None=尚未收到明确状态
     visible: bool = True           # 仅控制曲线显示，不影响数据继续采集
     latest: Optional[PowerSample] = None
-    points: deque[tuple[float, float]] = field(
-        default_factory=lambda: deque(maxlen=7200)
-    )
+    points: SampleBuffer = field(default_factory=SampleBuffer)
