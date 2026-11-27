@@ -8,7 +8,7 @@
 #define DEMO_MQTT_URI        "mqtt://10.16.7.14:1884"
 #define DEMO_MQTT_USERNAME   "LCH"
 #define DEMO_MQTT_PASSWORD   "909610@Lch"
-#define DEMO_REPORT_INTERVAL_MS  1000
+#define DEMO_REPORT_INTERVAL_MS  30000
 
 /* 功率上下限同样直接初始化,不保存到 NVS */
 #define DEMO_POWER_UPPER_W   1000.0f

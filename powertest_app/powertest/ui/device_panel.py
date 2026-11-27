@@ -1,0 +1,202 @@
+"""设备列表面板：同时充当图例、当前值表格和曲线可见性控制器。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView, QGroupBox, QHBoxLayout, QHeaderView,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+)
+
+from ..models import DeviceState
+from ..theme import OFFLINE, ONLINE, TEXT_MUTED, device_color
+
+
+class DevicePanel(QGroupBox):
+    """显示设备状态并向外发送用户选择，不直接操作曲线图元。"""
+
+    visibility_changed = Signal(str, bool)  # device_id、是否显示曲线
+    device_selected = Signal(str)           # 选中的 device_id；空字符串表示取消高亮
+    device_delete_requested = Signal(str)   # 请求删除指定设备的本地数据
+    device_color_requested = Signal(str)    # 请求修改指定设备的曲线颜色
+
+    COLUMNS = ("显示", "颜色", "设备 ID", "状态", "当前功率", "上下限", "采样时间")
+
+    def __init__(self) -> None:
+        super().__init__("设备 / 图例")
+        # device_id → 固定表格行，后续刷新只更新单元格，不重建整张表。
+        self._rows: dict[str, int] = {}
+        self._selected_device_id: str | None = None
+        self.table = QTableWidget(0, len(self.COLUMNS))
+        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # 设备数量达到 50 台时保持表格自身滚动，不把整个窗口无限撑高。
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+
+        # itemClicked 每次点击都会触发，因此再次点击同一设备可以取消高亮；
+        # itemSelectionChanged 在重复选中同一行时不会触发，不能满足切换需求。
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.itemClicked.connect(self._on_item_clicked)
+        self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
+
+        show_all = QPushButton("全部显示")
+        hide_all = QPushButton("全部隐藏")
+        color_button = QPushButton("修改颜色")
+        delete_button = QPushButton("删除选中")
+        show_all.clicked.connect(lambda: self._set_all_visible(True))
+        hide_all.clicked.connect(lambda: self._set_all_visible(False))
+        delete_button.clicked.connect(self._request_delete_selected)
+        color_button.clicked.connect(self._request_color_selected)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(show_all)
+        buttons.addWidget(hide_all)
+        buttons.addWidget(color_button)
+        buttons.addWidget(delete_button)
+        buttons.addStretch(1)
+        layout = QVBoxLayout(self)
+        layout.addLayout(buttons)
+        layout.addWidget(self.table)
+
+    @staticmethod
+    def _item(text: str = "") -> QTableWidgetItem:
+        """创建只读单元格，用户只能通过专用勾选框改变状态。"""
+        item = QTableWidgetItem(text)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        return item
+
+    def _ensure_row(self, state: DeviceState) -> int:
+        """设备首次出现时创建一行，并绑定不会随排序文本变化的 device_id。"""
+        if state.device_id in self._rows:
+            return self._rows[state.device_id]
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        self._rows[state.device_id] = row
+
+        visible = self._item()
+        visible.setFlags(
+            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable |
+            Qt.ItemFlag.ItemIsSelectable
+        )
+        visible.setCheckState(Qt.CheckState.Checked if state.visible else Qt.CheckState.Unchecked)
+        visible.setData(Qt.ItemDataRole.UserRole, state.device_id)
+        self.table.setItem(row, 0, visible)
+
+        # 色块与曲线使用同一个 color_index，因此表格就是持续可见的图例。
+        swatch = self._item("")
+        swatch.setBackground(device_color(state.color_index, state.custom_color))
+        swatch.setToolTip("双击修改该设备的曲线颜色")
+        self.table.setItem(row, 1, swatch)
+        for column in range(2, len(self.COLUMNS)):
+            self.table.setItem(row, column, self._item())
+        return row
+
+    def refresh(self, devices: tuple[DeviceState, ...]) -> None:
+        """将仓库状态同步到表格，程序更新期间屏蔽信号避免递归刷新。"""
+        self.table.blockSignals(True)
+
+        # 先移除已从仓库删除的设备，再按新行号重建映射。
+        current_ids = {state.device_id for state in devices}
+        removed_ids = set(self._rows) - current_ids
+        for device_id in removed_ids:
+            self.table.removeRow(self._rows.pop(device_id))
+        if removed_ids:
+            self._rows.clear()
+            for row in range(self.table.rowCount()):
+                bound_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                self._rows[bound_id] = row
+            if self._selected_device_id in removed_ids:
+                self._selected_device_id = None
+
+        for state in devices:
+            row = self._ensure_row(state)
+            self.table.item(row, 1).setBackground(
+                device_color(state.color_index, state.custom_color)
+            )
+            self.table.item(row, 0).setCheckState(
+                Qt.CheckState.Checked if state.visible else Qt.CheckState.Unchecked
+            )
+
+            # 状态同时提供图形符号和文字，不只依赖红绿颜色区分。
+            online = state.online
+            status_item = self.table.item(row, 3)
+            if online is True:
+                status_item.setText("● 在线")
+                status_item.setForeground(QColor(ONLINE))
+            elif online is False:
+                status_item.setText("○ 离线")
+                status_item.setForeground(QColor(OFFLINE))
+            else:
+                status_item.setText("? 未知")
+                status_item.setForeground(QColor(TEXT_MUTED))
+
+            sample = state.latest
+            self.table.item(row, 2).setText(state.device_id)
+            self.table.item(row, 4).setText(f"{sample.power_w:.2f} W" if sample else "—")
+            limit_text = {
+                "normal": "正常", "high": "超过上限", "low": "低于下限"
+            }.get(sample.limit_status if sample else "", "—")
+            self.table.item(row, 5).setText(limit_text)
+            self.table.item(row, 6).setText(
+                sample.sample_time if sample and sample.sample_time else "—"
+            )
+        self.table.blockSignals(False)
+
+    def clear(self) -> None:
+        """清除行映射、选择状态和全部表格内容。"""
+        self._rows.clear()
+        self._selected_device_id = None
+        self.table.setRowCount(0)
+
+    def selected_device(self) -> str | None:
+        """返回逻辑选中设备；取消高亮后不再依赖 currentRow。"""
+        return self._selected_device_id
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        """只有用户改变第 0 列勾选状态时才向外发送显隐事件。"""
+        if item.column() != 0:
+            return
+        device_id = item.data(Qt.ItemDataRole.UserRole)
+        self.visibility_changed.emit(device_id, item.checkState() == Qt.CheckState.Checked)
+
+    def _on_item_clicked(self, item: QTableWidgetItem) -> None:
+        """点击设备在“选中高亮”和“取消高亮”之间切换。"""
+        device_id = self.table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+        if device_id == self._selected_device_id:
+            self._selected_device_id = None
+            self.table.clearSelection()
+            self.device_selected.emit("")
+        else:
+            self._selected_device_id = device_id
+            self.device_selected.emit(device_id)
+
+    def _request_delete_selected(self) -> None:
+        """将删除意图交给主窗口确认，本组件不直接删除业务数据。"""
+        if self._selected_device_id:
+            self.device_delete_requested.emit(self._selected_device_id)
+
+    def _request_color_selected(self) -> None:
+        if self._selected_device_id:
+            self.device_color_requested.emit(self._selected_device_id)
+
+    def _on_item_double_clicked(self, item: QTableWidgetItem) -> None:
+        """双击颜色列打开颜色选择；其他列保持原有选中行为。"""
+        if item.column() == 1:
+            device_id = self.table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+            self.device_color_requested.emit(device_id)
+
+    def _set_all_visible(self, visible: bool) -> None:
+        """逐行修改勾选框，复用单行显隐逻辑同步 DeviceStore 和曲线。"""
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            item.setCheckState(Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)

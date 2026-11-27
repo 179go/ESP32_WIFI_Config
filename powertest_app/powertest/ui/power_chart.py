@@ -1,0 +1,343 @@
+"""功率曲线显示、实时追加与独立视口控制。
+
+- 运行时始终跟随最新数据，保持的是用户缩放后的 xSpan，而不是旧 xMin/xMax。
+- 用户缩放与数据追加分开处理，不重建 ViewBox；Y 用户缩放范围不被重置。
+- 暂停后可自由查看历史；运行时新数据会将右端移动到最新采样。
+- X/Y 使用真实数据坐标，刻度由 pyqtgraph 按当前视窗动态生成。
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QGroupBox, QToolTip, QVBoxLayout
+
+from ..models import DeviceState
+from ..theme import BORDER, SURFACE, TEXT_MUTED, TEXT_PRIMARY, device_color
+
+
+class PowerChart(QGroupBox):
+    """实时多设备曲线、独立 X/Y 操作、最新点跟随和数据点吸附。"""
+
+    def __init__(self) -> None:
+        super().__init__("功率曲线 (W)")
+        self._curves: dict[str, pg.PlotDataItem] = {}
+        self._devices: tuple[DeviceState, ...] = ()
+        self._selected: str | None = None
+        self._time_window = 0.0     # 0=显示全部数据；用户缩放 X 后保存缩放跨度
+        self._running = False
+        self._broker_connected = False
+        self._y_user_zoomed = False
+        self._last_range: tuple[tuple[float, float], tuple[float, float]] | None = None
+        self._rendered_revisions: dict[str, int] = {}
+
+        # ---------------- 绘图区 ----------------
+        axis = pg.DateAxisItem(orientation="bottom")
+        self.chart = pg.PlotWidget(axisItems={"bottom": axis}, background=SURFACE)
+        self.chart.setMinimumSize(520, 360)
+        self.chart.showGrid(x=False, y=True, alpha=0.28)
+        self.chart.setLabel("left", "功率", units="W", color=TEXT_PRIMARY)
+        self.chart.setLabel("bottom", "时间", color=TEXT_PRIMARY)
+
+        view = self.chart.getPlotItem().getViewBox()
+        # PanMode 左键拖拽平移，滚轮缩放；setMouseEnabled 决定各轴是否参与。
+        view.setMouseMode(pg.ViewBox.PanMode)
+        view.setMouseEnabled(x=True, y=True)
+        view.enableAutoRange(axis="x", enable=False)
+        view.enableAutoRange(axis="y", enable=False)
+        view.sigRangeChangedManually.connect(self._on_user_zoom)
+        for name in ("left", "bottom"):
+            axis_item = self.chart.getPlotItem().getAxis(name)
+            axis_item.setPen(pg.mkPen(BORDER))
+            axis_item.setTextPen(pg.mkPen(TEXT_MUTED))
+            # 禁止自动 k/M 等倍率前缀，Y 标签始终直接对应实际瓦特值。
+            if name == "left":
+                axis_item.enableAutoSIPrefix(False)
+
+        self._crosshair = pg.InfiniteLine(
+            angle=90, movable=False, pen=pg.mkPen(BORDER, width=1)
+        )
+        self.chart.addItem(self._crosshair, ignoreBounds=True)
+        self._crosshair.hide()
+        self._hover_marker = pg.ScatterPlotItem(size=12, pxMode=True)
+        self.chart.addItem(self._hover_marker, ignoreBounds=True)
+        self._hover_marker.hide()
+        self._mouse_proxy = pg.SignalProxy(
+            self.chart.scene().sigMouseMoved, rateLimit=40, slot=self._mouse_moved
+        )
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.chart, 1)
+        self._remember_range()
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def set_running(self, running: bool) -> None:
+        """运行时实时追加；暂停只冻结显示，后台仍累计采样版本。"""
+        if self._running == running:
+            return
+        self._running = running
+        if running:
+            self.update_devices(self._devices)
+
+    def set_broker_connected(self, connected: bool) -> None:
+        """仅保存状态，连接变化本身不重建用户视窗。"""
+        self._broker_connected = connected
+
+    def set_selected(self, device_id: str | None) -> None:
+        self._selected = device_id
+        self.refresh(self._devices, fit_y=False)
+
+    def clear(self) -> None:
+        for curve in self._curves.values():
+            self.chart.removeItem(curve)
+        self._curves.clear()
+        self._rendered_revisions.clear()
+        self._devices = ()
+        self._selected = None
+        self._time_window = 0.0
+        self._y_user_zoomed = False
+
+    def shutdown(self) -> None:
+        self._hide_hover()
+
+    def update_devices(self, devices: tuple[DeviceState, ...]) -> None:
+        """MQTT 数据入口：运行中立即追加新增样本，不等待周期定时器。"""
+        self._devices = devices
+        self._remove_stale_devices()
+        if self._running:
+            self.refresh(devices, fit_y=True, render_samples=True)
+
+    def _remove_stale_devices(self) -> None:
+        current_ids = {state.device_id for state in self._devices}
+        for device_id in set(self._curves) - current_ids:
+            self.chart.removeItem(self._curves.pop(device_id))
+            self._rendered_revisions.pop(device_id, None)
+        for device_id in set(self._rendered_revisions) - current_ids:
+            self._rendered_revisions.pop(device_id, None)
+        if self._selected not in current_ids:
+            self._selected = None
+
+    def refresh(
+        self,
+        devices: tuple[DeviceState, ...],
+        fit_y: bool = True,
+        render_samples: bool = False,
+    ) -> None:
+        """更新显示状态，render_samples=True 时仅追加版本变化的设备。
+
+        本方法不调用 autoRange、不重建 ViewBox，也不主动修改用户 Y 范围。
+        """
+        self._devices = devices
+        self._remove_stale_devices()
+
+        for state in devices:
+            if state.device_id not in self._curves:
+                curve = pg.PlotDataItem(connect="finite", name=state.device_id)
+                curve.setClipToView(True)
+                curve.setDownsampling(auto=True, method="peak")
+                self._curves[state.device_id] = curve
+                self.chart.addItem(curve)
+            curve = self._curves[state.device_id]
+
+            selected = state.device_id == self._selected
+            curve.setPen(pg.mkPen(
+                device_color(state.color_index, state.custom_color),
+                width=2.0 if selected else 1.25,
+                style=Qt.PenStyle.SolidLine,
+            ))
+            curve.setZValue(10 if selected else 0)
+            curve.setVisible(state.visible)
+
+            revision_changed = (
+                state.sample_revision != self._rendered_revisions.get(state.device_id, -1)
+            )
+            if render_samples and revision_changed:
+                if state.points:
+                    x_values, y_values = zip(*state.points)
+                    curve.setData(x=x_values, y=y_values)
+                else:
+                    curve.setData(x=[], y=[])
+                self._rendered_revisions[state.device_id] = state.sample_revision
+
+        if render_samples:
+            # 唯一的自动 X 滚动入口：始终复用用户最新缩放后的 xSpan。
+            self._follow_latest_position()
+        if fit_y:
+            self._fit_y_to_visible_data()
+
+    def _latest_curve_timestamp(self) -> float | None:
+        latest = None
+        for state in self._devices:
+            if not state.visible:
+                continue
+            curve = self._curves.get(state.device_id)
+            if curve is None:
+                continue
+            x_data, _ = curve.getData()
+            if x_data is not None and len(x_data) > 0:
+                value = float(x_data[-1])
+                latest = value if latest is None else max(latest, value)
+        return latest
+
+    def _earliest_curve_timestamp(self) -> float | None:
+        """查找当前可见曲线的最早采样时间，用于默认“全部数据”视图。"""
+        earliest = None
+        for state in self._devices:
+            if not state.visible:
+                continue
+            curve = self._curves.get(state.device_id)
+            if curve is None:
+                continue
+            x_data, _ = curve.getData()
+            if x_data is not None and len(x_data) > 0:
+                value = float(x_data[0])
+                earliest = value if earliest is None else min(earliest, value)
+        return earliest
+
+    def _follow_latest_position(self, force: bool = False) -> None:
+        """保持当前 xSpan 平移 X 视窗右端，绝不修改 Y 范围。"""
+        if not force and not self._running:
+            return
+        latest = self._latest_curve_timestamp()
+        if latest is None:
+            return
+
+        if self._time_window <= 0:
+            # 默认全部数据：X 左端使用最早真实样本，右端使用最新真实样本。
+            earliest = self._earliest_curve_timestamp()
+            if earliest is None:
+                return
+            left = earliest if earliest < latest else latest - 1.0
+            self.chart.setXRange(left, latest, padding=0.02)
+        else:
+            # 用户缩放 X 后只保持缩放跨度，不固定原来的 xMin/xMax。
+            span = self._time_window
+            if not math.isfinite(span) or span <= 0:
+                return
+            self.chart.setXRange(latest - span, latest, padding=0)
+        self._remember_range()
+
+    def _fit_y_to_visible_data(self) -> None:
+        """仅在用户未手动缩放 Y 时适配可见数据；用户缩放后绝不自动重置。"""
+        if self._y_user_zoomed:
+            return
+        x_range = self.chart.getPlotItem().getViewBox().viewRange()[0]
+        minimum = math.inf
+        maximum = -math.inf
+        for curve in self._curves.values():
+            if not curve.isVisible():
+                continue
+            x_data, y_data = curve.getData()
+            if x_data is None or y_data is None or len(x_data) == 0:
+                continue
+            mask = (x_data >= x_range[0]) & (x_data <= x_range[1])
+            if not np.any(mask):
+                continue
+            visible_y = y_data[mask]
+            minimum = min(minimum, float(np.min(visible_y)))
+            maximum = max(maximum, float(np.max(visible_y)))
+
+        if not math.isfinite(minimum) or not math.isfinite(maximum):
+            return
+        padding = (max(abs(minimum) * 0.05, 1.0) if minimum == maximum
+                   else (maximum - minimum) * 0.10)
+        self.chart.setYRange(minimum - padding, maximum + padding, padding=0)
+        self._remember_range()
+
+    def _remember_range(self) -> None:
+        x_range, y_range = self.chart.getPlotItem().getViewBox().viewRange()
+        self._last_range = (tuple(x_range), tuple(y_range))
+
+    def _on_user_zoom(self, *_args) -> None:
+        """缩放事件只记录新 xSpan 和 Y 自定义状态，不固定旧的 X 视窗位置。"""
+        x_range, y_range = self.chart.getPlotItem().getViewBox().viewRange()
+        if self._last_range is not None:
+            old_x, old_y = self._last_range
+            x_changed = any(
+                not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+                for a, b in zip(x_range, old_x)
+            )
+            y_changed = any(
+                not math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+                for a, b in zip(y_range, old_y)
+            )
+            if x_changed:
+                span = x_range[1] - x_range[0]
+                if math.isfinite(span) and span > 0:
+                    self._time_window = span
+            if y_changed:
+                self._y_user_zoomed = True
+        self._remember_range()
+
+    def _mouse_moved(self, event) -> None:
+        """只吸附屏幕坐标附近的真实数据点，空白区域不显示信息。"""
+        position = event[0]
+        view = self.chart.getPlotItem().getViewBox()
+        if not view.sceneBoundingRect().contains(position):
+            self._hide_hover()
+            return
+
+        mouse = view.mapSceneToView(position)
+        pixel_width, pixel_height = (abs(value) for value in view.viewPixelSize())
+        if pixel_width == 0 or pixel_height == 0:
+            self._hide_hover()
+            return
+
+        best_distance = math.inf
+        best_point = None
+        best_color = None
+        for state in self._devices:
+            if not state.visible:
+                continue
+            curve = self._curves.get(state.device_id)
+            if curve is None:
+                continue
+            x_data, y_data = curve.getData()
+            if x_data is None or len(x_data) == 0:
+                continue
+            index = int(np.searchsorted(x_data, mouse.x()))
+            for candidate in {index, index - 1}:
+                if candidate < 0 or candidate >= len(x_data):
+                    continue
+                dx = (float(x_data[candidate]) - mouse.x()) / pixel_width
+                dy = (float(y_data[candidate]) - mouse.y()) / pixel_height
+                distance = math.hypot(dx, dy)
+                if distance < best_distance:
+                    best_distance = distance
+                    best_point = (state.device_id, float(x_data[candidate]),
+                                  float(y_data[candidate]))
+                    best_color = device_color(state.color_index, state.custom_color)
+
+        if best_point is None or best_distance > 12:
+            self._hide_hover()
+            return
+
+        device_id, timestamp, power = best_point
+        self._crosshair.setPos(timestamp)
+        self._crosshair.show()
+        self._hover_marker.setData(x=[timestamp], y=[power])
+        self._hover_marker.setBrush(pg.mkBrush(best_color))
+        self._hover_marker.setPen(pg.mkPen(SURFACE, width=2))
+        self._hover_marker.show()
+        time_text = datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        QToolTip.showText(
+            QCursor.pos(), f"{device_id}\n时间: {time_text}\n功率: {power:.2f} W",
+            self.chart,
+        )
+
+    def _hide_hover(self) -> None:
+        self._crosshair.hide()
+        self._hover_marker.hide()
+        QToolTip.hideText()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt virtual method
+        self._hide_hover()
+        super().leaveEvent(event)

@@ -1,0 +1,44 @@
+"""Qt 应用装配与事件循环入口。
+
+本模块只负责“把各层对象组装起来”，不处理 MQTT 报文，也不直接更新曲线。
+启动顺序：日志 → QApplication → 全局样式 → 控制器 → 主窗口 → 事件循环。
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+
+from PySide6.QtWidgets import QApplication
+
+from .controller import AppController
+from .theme import APP_STYLESHEET
+from .ui.main_window import MainWindow
+
+
+def main() -> int:
+    """创建桌面应用并运行到主窗口关闭，返回 Qt 事件循环退出码。"""
+    # 在任何界面创建之前配置日志，便于定位配置加载和 MQTT 初始化问题。
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    # QApplication 是 Qt GUI 的全局应用对象，负责事件分发、窗口系统和主事件循环。
+    # 它必须先于 QWidget/对话框等 UI 对象创建，整个进程只创建一个。
+    app = QApplication(sys.argv)
+    app.setApplicationName("PowerTest")
+    app.setOrganizationName("PowerTest")
+    app.setStyle("Fusion")
+    app.setStyleSheet(APP_STYLESHEET)
+
+    # 控制器加载配置并建立 MQTT 服务、设备仓库和信号连接。
+    # MainWindow 只持有控制器引用，通过调用控制器方法表达用户意图。
+    controller = AppController()
+    window = MainWindow(controller)
+    window.show()
+
+    # app.exec() 会阻塞在这里，持续处理鼠标、键盘、定时器和 Qt 信号。
+    # paho 网络线程通过 Qt 信号把消息送到主线程后，界面才能安全刷新。
+    # 主窗口关闭且事件循环退出后，main() 返回退出码。
+    return app.exec()
