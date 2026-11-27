@@ -12,17 +12,18 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from .controller import AppController
+from .logging_setup import setup_logging
 from .theme import APP_STYLESHEET
 from .ui.main_window import MainWindow
 
 
 def main() -> int:
     """创建桌面应用并运行到主窗口关闭，返回 Qt 事件循环退出码。"""
-    # 在任何界面创建之前配置日志，便于定位配置加载和 MQTT 初始化问题。
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    # 在任何界面创建之前配置日志：控制台 + 本地按天轮转文件，并装好崩溃兜底。
+    # 封装成 --windowed exe 后没有控制台，日志与未捕获异常都靠该文件记录。
+    log_path = setup_logging(logging.INFO)
+    _log = logging.getLogger(__name__)
+    _log.info("启动 PowerTest，日志文件: %s", log_path or "（不可写，仅控制台）")
 
     # QApplication 是 Qt GUI 的全局应用对象，负责事件分发、窗口系统和主事件循环。
     # 它必须先于 QWidget/对话框等 UI 对象创建，整个进程只创建一个。
