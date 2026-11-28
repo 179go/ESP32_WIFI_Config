@@ -107,6 +107,14 @@ class PowerChart(QGroupBox):
         curve.setData(x=np.empty(0), y=np.empty(0))
         self._rendered_revisions[device_id] = -1
 
+    def show_all_data(self) -> None:
+        """历史导入后显式展开到全部数据，即使当前处于暂停状态也能立即显示。"""
+        self._time_window = 0.0
+        self._y_user_zoomed = False
+        self.refresh(self._devices, fit_y=False, render_samples=True)
+        self._follow_latest_position(force=True)
+        self._fit_y_to_visible_data()
+
     def clear(self) -> None:
         for curve in self._curves.values():
             self.chart.removeItem(curve)
@@ -191,6 +199,16 @@ class PowerChart(QGroupBox):
         if fit_y:
             self._fit_y_to_visible_data()
 
+    @staticmethod
+    def _original_curve_data(curve: pg.PlotDataItem):
+        """读取未经视窗裁剪和降采样的原始数据。
+
+        新提交开启 clipToView/peak 后，getData() 返回的是当前显示数据；用户拖离
+        最新区域时再用它计算 latest 会得到旧点。因此视窗跟随、Y 适配和鼠标吸附
+        必须统一读取 getOriginalDataset()。
+        """
+        return curve.getOriginalDataset()
+
     def _latest_curve_timestamp(self) -> float | None:
         latest = None
         for state in self._devices:
@@ -199,7 +217,7 @@ class PowerChart(QGroupBox):
             curve = self._curves.get(state.device_id)
             if curve is None:
                 continue
-            x_data, _ = curve.getData()
+            x_data, _ = self._original_curve_data(curve)
             if x_data is not None and len(x_data) > 0:
                 value = float(x_data[-1])
                 latest = value if latest is None else max(latest, value)
@@ -214,7 +232,7 @@ class PowerChart(QGroupBox):
             curve = self._curves.get(state.device_id)
             if curve is None:
                 continue
-            x_data, _ = curve.getData()
+            x_data, _ = self._original_curve_data(curve)
             if x_data is not None and len(x_data) > 0:
                 value = float(x_data[0])
                 earliest = value if earliest is None else min(earliest, value)
@@ -253,7 +271,7 @@ class PowerChart(QGroupBox):
         for curve in self._curves.values():
             if not curve.isVisible():
                 continue
-            x_data, y_data = curve.getData()
+            x_data, y_data = self._original_curve_data(curve)
             if x_data is None or y_data is None or len(x_data) == 0:
                 continue
             mask = (x_data >= x_range[0]) & (x_data <= x_range[1])
@@ -318,7 +336,7 @@ class PowerChart(QGroupBox):
             curve = self._curves.get(state.device_id)
             if curve is None:
                 continue
-            x_data, y_data = curve.getData()
+            x_data, y_data = self._original_curve_data(curve)
             if x_data is None or len(x_data) == 0:
                 continue
             index = int(np.searchsorted(x_data, mouse.x()))
@@ -330,7 +348,7 @@ class PowerChart(QGroupBox):
                 distance = math.hypot(dx, dy)
                 if distance < best_distance:
                     best_distance = distance
-                    best_point = (state.device_id, float(x_data[candidate]),
+                    best_point = (state.display_name, float(x_data[candidate]),
                                   float(y_data[candidate]))
                     best_color = device_color(state.color_index, state.custom_color)
 
