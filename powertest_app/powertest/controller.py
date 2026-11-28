@@ -153,18 +153,50 @@ class AppController(QObject):
         真实 id 始终不变（MQTT 匹配、samples 表都不动）；别名只影响界面与导出显示。
         """
         self.device_store.set_alias(device_id, alias)
-        if self.recorder is not None:
+        state = self.device_store.get(device_id)
+        if state is not None and not state.is_history and self.recorder is not None:
+            # 实时设备别名才持久化到当前库；历史导入设备不修改源库或当前库。
             try:
                 self.recorder.set_alias(device_id, alias)
             except Exception:  # 别名落库失败不能影响界面，仅记录
                 _LOG.exception("保存设备别名失败")
         self.devices_changed.emit()
 
-    def remove_device(self, device_id: str) -> None:
-        """删除指定设备的本地状态，并通知表格和曲线同步移除。"""
-        if self.device_store.remove(device_id):
+    def import_history(self, samples: dict[str, list[PowerSample]],
+                       aliases: dict[str, str]) -> int:
+        """把历史库样本加入独立设备曲线，返回导入样本总数。
+
+        本路径不调用 _record_sample，因此不会把旧数据重复写回当前数据库。
+        """
+        total = 0
+        for device_id, device_samples in samples.items():
+            if not device_samples:
+                continue
+            self.device_store.import_history_device(
+                device_id, aliases.get(device_id), device_samples
+            )
+            total += len(device_samples)
+        self.devices_changed.emit()
+        self.log_message.emit(f"已导入 {total:,} 条历史样本")
+        return total
+
+    def add_devices(self, device_ids: list[str]) -> None:
+        """把设备管理窗口选中的设备加入监控，支持误删后重新添加。"""
+        count = self.device_store.add_devices(device_ids)
+        if count:
             self.devices_changed.emit()
-            self.log_message.emit(f"已删除设备 {device_id}")
+            self.log_message.emit(f"已添加 {count} 台设备")
+
+    def remove_devices(self, device_ids: list[str]) -> None:
+        """一次删除多台实时或历史设备，只发送一次 UI 更新信号。"""
+        count = self.device_store.remove_many(device_ids)
+        if count:
+            self.devices_changed.emit()
+            self.log_message.emit(f"已删除 {count} 台设备")
+
+    def remove_device(self, device_id: str) -> None:
+        """保留单设备删除入口，内部复用批量实现。"""
+        self.remove_devices([device_id])
 
     def clear_devices(self) -> None:
         """清空设备仓库，随后由 MainWindow 同步清空表格和曲线。"""

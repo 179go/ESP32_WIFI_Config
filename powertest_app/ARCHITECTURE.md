@@ -176,6 +176,8 @@ powertest_app/
 │   └── ui/
 │       ├── __init__.py
 │       ├── main_window.py     # 主窗口装配、按钮事件、QTimer 统一刷新
+│       ├── device_management_dialog.py # status 设备注册表、在线优先、刷新与添加
+│       ├── history_dialog.py  # 历史 DB/设备/时间段选择，后台只读导入
 │       ├── broker_dialog.py   # Broker 参数输入，不执行连接
 │       ├── subscription_dialog.py # 主题列表编辑，不直接调用 MQTT
 │       ├── device_panel.py    # 设备/图例表格、在线状态、显隐和选中
@@ -186,7 +188,24 @@ powertest_app/
     └── test_config_store.py   # 订阅通配符校验和配置读写
 ```
 
-## 8. 后续扩展建议
+## 8. 设备发现与误删恢复
+
+DeviceStore 将“status 发现的实时设备注册表”和“已加入监控的设备”分开。
+设备管理窗口读取 discovered_devices，在线设备始终排在离线/未知设备之前，
+支持手动刷新和勾选添加。删除实时设备只清除 added/曲线内存，不移除注册信息；
+后续功率样本仍更新最新值并可落库，用户可在设备管理中重新添加。
+
+## 9. 历史数据导入
+
+`HistoryImportDialog` 默认使用当前 `default_db_path()`，也允许用户选择其他 DB。
+`HistoryDatabaseReader` 使用 SQLite `mode=ro` 和 `query_only`，按设备、别名及
+时间段只读查询；实际样本读取在 QThread 后台执行。
+
+导入结果由 `AppController.import_history()` 写入 DeviceStore，但不调用实时
+记录器，避免重复写库。历史设备内部 ID 为 `history::原始ID`，显示名为
+`历史｜原始ID-别名`，因此同名实时设备和历史设备可同时存在、分别配色和删除。
+
+## 10. 后续扩展建议
 
 - 增加数据库：新建独立存储模块，在控制器更新 DeviceStore 后追加持久化，不把 SQL 写进 UI。
 - 增加报警：新建报警规则模块，根据 PowerSample 产生报警对象，再由界面显示。

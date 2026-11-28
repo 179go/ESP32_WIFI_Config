@@ -113,11 +113,16 @@ class DeviceState:
     alias: Optional[str] = None        # 用户设置的可读后缀名；None 表示未命名
     sample_revision: int = 0       # 每个真实样本递增，曲线据此只追加变化设备的数据
     online: Optional[bool] = None  # True=在线，False=离线，None=尚未收到明确状态
-    visible: bool = True           # 仅控制曲线显示；隐藏后新数据只存库、不进内存缓冲
+    visible: bool = True           # 实时设备隐藏后只存库；历史设备隐藏时保留已导入数据
     latest: Optional[PowerSample] = None
     points: SampleBuffer = field(default_factory=SampleBuffer)
+    is_history: bool = False        # 历史导入设备与实时设备即使原 ID 相同也分别存在
+    origin_device_id: Optional[str] = None  # 历史库中的原始设备 ID
+    added: bool = False             # 是否加入监控；status 发现的实时设备默认仅注册
 
     @property
     def display_name(self) -> str:
-        """界面/导出显示名：有别名时拼成「真实ID-别名」，否则就是真实 ID。"""
-        return f"{self.device_id}-{self.alias}" if self.alias else self.device_id
+        """实时设备显示「ID-别名」，历史设备额外带“历史”标记。"""
+        source_id = self.origin_device_id or self.device_id
+        name = f"{source_id}-{self.alias}" if self.alias else source_id
+        return f"历史｜{name}" if self.is_history else name

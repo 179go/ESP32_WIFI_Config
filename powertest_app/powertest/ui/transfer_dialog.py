@@ -2,7 +2,7 @@
 
 两种入口共用本对话框：
 - 表到期被动转移（由主窗口在表龄超限时弹出，此时监控已暂停）；
-- 用户主动点击工具栏“转移数据”按钮（监控不暂停，后台安全操作）。
+- 用户主动点击工具栏“导出历史数据”按钮（监控不暂停，后台安全操作）。
 
 两种转移方式以标签页呈现：
 1. 归档：把整个数据库用 SQLite 在线备份导出为 .db 快照，然后清空重开；
@@ -108,7 +108,7 @@ class TransferDialog(QDialog):
         self._succeeded = False
 
         self.setWindowTitle(
-            "数据库已满保留期，请转移数据" if expiry_mode else "转移数据"
+            "数据库已满保留期，请转移数据" if expiry_mode else "导出历史数据"
         )
         self.setMinimumWidth(600)
 
