@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Iterable
 
 from PySide6.QtCore import QObject, Signal
@@ -15,6 +16,7 @@ from .config_store import ConfigStore, normalize_topics
 from .device_store import DeviceStore
 from .models import BrokerConfig, DeviceStatus, PowerSample
 from .mqtt_service import MqttService
+from .persistence.recorder import SqliteSampleRecorder
 from .protocol import PayloadError, route_message
 
 _LOG = logging.getLogger(__name__)
@@ -28,11 +30,20 @@ class AppController(QObject):
     subscriptions_changed = Signal()        # 订阅列表已经保存并提交
     log_message = Signal(str)               # 面向用户的简短运行提示
 
-    def __init__(self, config_store: ConfigStore | None = None) -> None:
+    def __init__(
+        self,
+        config_store: ConfigStore | None = None,
+        recorder: SqliteSampleRecorder | None = None,
+    ) -> None:
         super().__init__()
         # 可在测试中注入临时 ConfigStore；正常启动使用用户级配置路径。
         self.config_store = config_store or ConfigStore()
         self.broker_config, self._topics = self.config_store.load()
+
+        # 持久化记录器可选：为 None 时完全不落盘，回到无数据库的旧行为。
+        self.recorder = recorder
+        # 暂停标志：表到期转移期间为 True，此时丢弃新消息、不更新曲线与数据库。
+        self._monitoring_paused = False
 
         # DeviceStore 只由本控制器在 Qt 主线程更新，MainWindow 只读取或修改可见性。
         self.device_store = DeviceStore()
@@ -45,6 +56,28 @@ class AppController(QObject):
         self.mqtt.message_received.connect(self._on_message)
         self.mqtt.error_occurred.connect(self._on_error)
         self._connected = False
+
+    @property
+    def monitoring_paused(self) -> bool:
+        """当前是否因表到期而暂停监控（暂停期间丢弃消息、停止写库）。"""
+        return self._monitoring_paused
+
+    def pause_monitoring(self) -> None:
+        """表到期转移期间调用：停止写库并丢弃后续消息，保留 Broker 连接。
+
+        只切断“数据处理”这条链路，不主动断开 MQTT，避免转移完成后还需重连。
+        """
+        if self._monitoring_paused:
+            return
+        self._monitoring_paused = True
+        self.log_message.emit("监控已暂停：请先转移归档数据库")
+
+    def resume_monitoring(self) -> None:
+        """用户完成转移后调用，恢复正常的数据处理。"""
+        if not self._monitoring_paused:
+            return
+        self._monitoring_paused = False
+        self.log_message.emit("监控已恢复")
 
     @property #这是装饰器，加上后，topics方法就变成了一个属性，可以像访问属性一样访问它，而不需要加括号调用。
     def topics(self) -> tuple[str, ...]:
@@ -107,11 +140,15 @@ class AppController(QObject):
         self.log_message.emit(message)
 
     def _on_message(self, topic: str, payload: str) -> None:
-        """消息处理主路径：协议解析 → 更新仓库 → 通知 UI。
+        """消息处理主路径：协议解析 → 落盘 → 更新仓库 → 通知 UI。
 
         单条异常消息只记录并丢弃，不能影响后续消息或导致应用退出。
         这里不直接刷新控件，MainWindow 用 dirty 标记和 QTimer 合并刷新。
+        表到期转移期间（monitoring_paused）直接丢弃消息；记录器异常被吞掉，
+        磁盘问题绝不能拖累实时监控。
         """
+        if self._monitoring_paused:
+            return
         try:
             message = route_message(topic, payload)
         except PayloadError as exc:
@@ -119,6 +156,7 @@ class AppController(QObject):
             return
 
         if isinstance(message, PowerSample):
+            self._record_sample(message)
             self.device_store.apply_sample(message)
         elif isinstance(message, DeviceStatus):
             self.device_store.apply_status(message)
@@ -126,6 +164,17 @@ class AppController(QObject):
             return
         self.devices_changed.emit()
 
+    def _record_sample(self, sample: PowerSample) -> None:
+        """把样本投递给持久化记录器；失败仅记录日志，不影响主业务。"""
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.enqueue(sample, recv_time=time.time())
+        except Exception:  # 记录器内部异常不应中断监控
+            _LOG.exception("写入持久化记录器失败")
+
     def shutdown(self) -> None:
-        """主窗口关闭时释放 MQTT 网络线程。"""
+        """主窗口关闭时释放 MQTT 网络线程与数据库写入线程。"""
         self.mqtt.shutdown()
+        if self.recorder is not None:
+            self.recorder.close()

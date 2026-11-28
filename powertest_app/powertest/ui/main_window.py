@@ -12,11 +12,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..controller import AppController
+from ..persistence.recorder import RetentionStatus
+from ..retention import RetentionMonitor
 from ..theme import OFFLINE, ONLINE, device_color
 from .broker_dialog import BrokerDialog
 from .device_panel import DevicePanel
 from .power_chart import PowerChart
 from .subscription_dialog import SubscriptionDialog
+from .transfer_dialog import TransferDialog
 
 
 class MainWindow(QMainWindow):
@@ -27,6 +30,8 @@ class MainWindow(QMainWindow):
         self.controller = controller
         # 数据刷新由 MQTT 消息驱动；150ms 仅用于合并同一批多设备消息。
         self._dirty = False
+        # 表到期处理防重入：弹窗期间再次触发直接忽略。
+        self._handling_retention = False
         self.setWindowTitle("PowerTest 多板卡功率监控")
         self.resize(1380, 820)
 
@@ -37,6 +42,8 @@ class MainWindow(QMainWindow):
         self.disconnect_button.setEnabled(False)
         self.subscription_button = QPushButton("订阅管理")
         self.clear_button = QPushButton("清除设备数据")
+        self.transfer_button = QPushButton("转移数据")
+        self.transfer_button.setToolTip("主动导出/归档数据库（归档整库或导出 Excel）")
         self.run_button = QPushButton("开始")
         self.run_button.setToolTip("开始或暂停曲线显示；暂停时后台仍继续接收数据")
 
@@ -50,6 +57,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.disconnect_button)
         toolbar.addWidget(self.subscription_button)
         toolbar.addWidget(self.clear_button)
+        toolbar.addWidget(self.transfer_button)
         toolbar.addWidget(self.run_button)
         toolbar.addStretch(1)
         toolbar.addSpacing(12)
@@ -76,6 +84,7 @@ class MainWindow(QMainWindow):
         self.disconnect_button.clicked.connect(self.controller.disconnect_broker)
         self.subscription_button.clicked.connect(self._show_subscriptions)
         self.clear_button.clicked.connect(self._clear_devices)
+        self.transfer_button.clicked.connect(self._show_transfer_dialog)
         self.run_button.clicked.connect(self._toggle_curve_running)
         self.device_panel.visibility_changed.connect(self._change_visibility)
         self.device_panel.device_selected.connect(self._change_selected_device)
@@ -92,6 +101,70 @@ class MainWindow(QMainWindow):
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.setInterval(150)
         self.refresh_timer.timeout.connect(self._refresh_views)
+
+        # 表龄监控：仅在启用持久化（recorder 非空）时创建，定期检查是否到期。
+        self.retention: RetentionMonitor | None = None
+        if self.controller.recorder is not None:
+            self.retention = RetentionMonitor(self.controller.recorder, parent=self)
+            self.retention.expired.connect(self._on_retention_expired)
+            self.retention.start()
+
+    def _on_retention_expired(self, status: RetentionStatus) -> None:
+        """表已满保留期：暂停监控并弹出转移对话框（被动转移）。
+
+        与主动转移不同：到期属于“必须立即处理”，暂停监控与曲线避免继续往满表写入；
+        用户完成任一转移方式并确认后恢复。
+        """
+        if self._handling_retention:
+            return
+        if self.controller.recorder is None:
+            return
+        self._handling_retention = True
+        was_running = self.chart.running
+        try:
+            self.controller.pause_monitoring()
+            self.chart.set_running(False)
+            dialog = TransferDialog(
+                self.controller.recorder, status, expiry_mode=True, parent=self
+            )
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._handling_retention = False
+
+        if accepted:
+            self.controller.resume_monitoring()
+            self.chart.set_running(was_running)
+            if self.retention is not None:
+                self.retention.reset()
+        else:
+            # 用户取消：保持暂停避免继续往满表写入；下周期再次提示。
+            self.statusBar().showMessage(
+                "数据库仍需转移，监控保持暂停；请尽快转移后继续", 0
+            )
+            if self.retention is not None:
+                self.retention.reset()
+
+    def _show_transfer_dialog(self) -> None:
+        """用户主动转移数据（不暂停监控，后台安全操作）。
+
+        主动转移只是常规导出/归档，不强制暂停实时监控；但若表已到期，则提示用户
+        应先完成转移。导出/归档均用独立只读连接与 id 高水位删除，和写线程并存安全。
+        """
+        recorder = self.controller.recorder
+        if recorder is None:
+            QMessageBox.information(
+                self, "无法转移", "本次运行未启用数据持久化（数据库不可用）。"
+            )
+            return
+        status = recorder.retention_status()
+        dialog = TransferDialog(recorder, status, expiry_mode=False, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            # 手动转移成功后，若当前仍处于到期暂停，则一并恢复监控。
+            if self.controller.monitoring_paused:
+                self.controller.resume_monitoring()
+                if self.retention is not None:
+                    self.retention.reset()
+            self.statusBar().showMessage("数据转移完成", 5000)
 
     def _show_broker_dialog(self) -> None:
         """编辑连接参数；只有用户确认后才交给控制器保存并连接。"""
@@ -185,8 +258,10 @@ class MainWindow(QMainWindow):
         self._dirty = False
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt virtual method
-        """关闭窗口先停止定时器和网络线程，再进入 Qt 对象销毁流程。"""
+        """关闭窗口先停止定时器、监控、网络线程与数据库写入，再进入销毁流程。"""
         self.refresh_timer.stop()
+        if self.retention is not None:
+            self.retention.stop()
         self.chart.shutdown()
         self.controller.shutdown()
         super().closeEvent(event)

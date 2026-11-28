@@ -14,3 +14,12 @@ sdkconfig.old
 __pycache__/
 .pytest_cache/
 *.py[cod]
+
+# Powertest runtime logs
+powertest_app/logs/
+
+# Powertest SQLite data
+powertest_app/data/
+*.db
+*.db-wal
+*.db-shm

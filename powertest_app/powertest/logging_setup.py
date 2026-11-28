@@ -18,23 +18,12 @@ import sys
 import threading
 from pathlib import Path
 
+from .paths import log_directory
+
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 _LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 _BACKUP_DAYS = 7
 _LOG_FILENAME = "powertest.log"
-
-
-def _app_dir() -> Path:
-    """返回程序所在目录：冻结时为 exe 同目录，否则为项目根（powertest_app）。"""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    # 本文件位于 powertest_app/powertest/logging_setup.py，上两级即 powertest_app。
-    return Path(__file__).resolve().parent.parent
-
-
-def log_directory() -> Path:
-    """日志目录；集中在此定义，便于 UI 或帮助文档引用同一路径。"""
-    return _app_dir() / "logs"
 
 
 def _install_exception_hooks() -> None:
