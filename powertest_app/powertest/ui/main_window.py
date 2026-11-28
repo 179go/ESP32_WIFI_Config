@@ -36,12 +36,10 @@ class MainWindow(QMainWindow):
         self.resize(1380, 820)
 
         # ---------------- 顶部操作区：只收集用户意图 ----------------
+        # 连接/断开合并为一个按钮：未连接时显示“连接 Broker”，已连接时显示“断开”。
         self.connect_button = QPushButton("连接 Broker")
         self.connect_button.setProperty("primary", True)
-        self.disconnect_button = QPushButton("断开")
-        self.disconnect_button.setEnabled(False)
         self.subscription_button = QPushButton("订阅管理")
-        self.clear_button = QPushButton("清除设备数据")
         self.transfer_button = QPushButton("转移数据")
         self.transfer_button.setToolTip("主动导出/归档数据库（归档整库或导出 Excel）")
         self.run_button = QPushButton("开始")
@@ -54,9 +52,7 @@ class MainWindow(QMainWindow):
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(self.connect_button)
-        toolbar.addWidget(self.disconnect_button)
         toolbar.addWidget(self.subscription_button)
-        toolbar.addWidget(self.clear_button)
         toolbar.addWidget(self.transfer_button)
         toolbar.addWidget(self.run_button)
         toolbar.addStretch(1)
@@ -80,16 +76,16 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("默认订阅: power/v1/+/status 和 power/v1/+/telemetry")
 
         # ---------------- 用户操作 → 对话框/控制器 ----------------
-        self.connect_button.clicked.connect(self._show_broker_dialog)
-        self.disconnect_button.clicked.connect(self.controller.disconnect_broker)
+        self.connect_button.clicked.connect(self._toggle_connection)
         self.subscription_button.clicked.connect(self._show_subscriptions)
-        self.clear_button.clicked.connect(self._clear_devices)
         self.transfer_button.clicked.connect(self._show_transfer_dialog)
         self.run_button.clicked.connect(self._toggle_curve_running)
         self.device_panel.visibility_changed.connect(self._change_visibility)
+        self.device_panel.all_visibility_requested.connect(self._change_all_visibility)
         self.device_panel.device_selected.connect(self._change_selected_device)
         self.device_panel.device_delete_requested.connect(self._delete_device)
         self.device_panel.device_color_requested.connect(self._change_device_color)
+        self.device_panel.device_alias_changed.connect(self._change_device_alias)
 
         # ---------------- 控制器通知 → 界面状态 ----------------
         self.controller.connection_changed.connect(self._connection_changed)
@@ -166,6 +162,13 @@ class MainWindow(QMainWindow):
                     self.retention.reset()
             self.statusBar().showMessage("数据转移完成", 5000)
 
+    def _toggle_connection(self) -> None:
+        """合并的连接/断开按钮：未连接→弹出连接对话框；已连接→直接断开。"""
+        if self.controller.connected:
+            self.controller.disconnect_broker()
+        else:
+            self._show_broker_dialog()
+
     def _show_broker_dialog(self) -> None:
         """编辑连接参数；只有用户确认后才交给控制器保存并连接。"""
         dialog = BrokerDialog(self.controller.broker_config, self)
@@ -178,13 +181,14 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.controller.update_topics(dialog.topics())
 
-    def _clear_devices(self) -> None:
-        """清除本地显示数据，不影响设备继续上报，也不修改 Broker。"""
-        answer = QMessageBox.question(self, "清除数据", "确定清除全部设备、曲线和状态吗？")
-        if answer == QMessageBox.StandardButton.Yes:
-            self.controller.clear_devices()
-            self.device_panel.clear()
-            self.chart.clear()
+    def _change_all_visibility(self, visible: bool) -> None:
+        """全部显示/全部隐藏：隐藏时先落库再清各设备内存曲线（后台仍继续采集）。"""
+        self.controller.set_all_devices_visible(visible)
+        if not visible:
+            # 逐台显式清空曲线，避免已清缓冲后旧曲线残留。
+            for state in self.controller.device_store.devices:
+                self.chart.reset_device(state.device_id)
+        self.chart.refresh(self.controller.device_store.devices, fit_y=False)
 
     def _toggle_curve_running(self) -> None:
         """切换曲线运行状态，按钮文字始终表示下一步可执行的操作。"""
@@ -206,7 +210,7 @@ class MainWindow(QMainWindow):
         self.chart.refresh(self.controller.device_store.devices, fit_y=False)
 
     def _delete_device(self, device_id: str) -> None:
-        """删除单台设备的本地记录；后续收到新数据时可重新出现。"""
+        """右键菜单删除单台设备的本地记录；后续收到新数据时可重新出现。"""
         answer = QMessageBox.question(
             self, "删除设备",
             f"确定删除 {device_id} 的本地状态和历史曲线吗？\n"
@@ -217,13 +221,25 @@ class MainWindow(QMainWindow):
             self.controller.remove_device(device_id)
             self._refresh_views()
 
+    def _change_device_alias(self, device_id: str, alias: str) -> None:
+        """右键重命名：只改显示后缀名，真实 id 不变，并同步落库供导出使用。"""
+        self.controller.set_device_alias(device_id, alias)
+        self.device_panel.refresh(self.controller.device_store.devices)
+        self.chart.refresh(self.controller.device_store.devices, fit_y=False)
+
     def _change_selected_device(self, device_id: str) -> None:
         """空字符串表示再次点击了已选设备，取消高亮。"""
         self.chart.set_selected(device_id or None)
 
     def _change_visibility(self, device_id: str, visible: bool) -> None:
-        """隐藏只影响显示；DeviceStore 仍会继续追加该设备的新样本。"""
-        self.controller.device_store.set_visible(device_id, visible)
+        """勾选/取消“显示”即切换该设备曲线。
+
+        隐藏=清空该设备内存曲线（先落库），之后新数据只写库不进内存；再次勾选
+        曲线从最新数据重新累积。这里显式重置对应曲线，避免旧曲线残留。
+        """
+        self.controller.set_device_visibility(device_id, visible)
+        if not visible:
+            self.chart.reset_device(device_id)
         self.chart.refresh(self.controller.device_store.devices)
 
     def _connection_changed(self, connected: bool, text: str) -> None:
@@ -233,8 +249,9 @@ class MainWindow(QMainWindow):
         self.connection_label.setStyleSheet(
             f"color: {ONLINE if connected else OFFLINE}; font-weight: 600;"
         )
-        self.connect_button.setEnabled(not connected)
-        self.disconnect_button.setEnabled(connected)
+        # 单个连接/断开按钮：文字始终表示“下一步可执行的操作”。
+        self.connect_button.setText("断开" if connected else "连接 Broker")
+        self.connect_button.setEnabled(True)
         # Broker 断开时冻结时间窗口；已有曲线和手动缩放仍保留供查看。
         self.chart.set_broker_connected(connected)
         self.statusBar().showMessage(text, 5000)

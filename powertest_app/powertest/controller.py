@@ -47,6 +47,12 @@ class AppController(QObject):
 
         # DeviceStore 只由本控制器在 Qt 主线程更新，MainWindow 只读取或修改可见性。
         self.device_store = DeviceStore()
+        # 设备首次出现时若库中存过别名，自动带上（设备可能在本次运行中才上线）。
+        if self.recorder is not None:
+            try:
+                self.device_store.seed_aliases(self.recorder.get_aliases())
+            except Exception:
+                _LOG.exception("读取已保存的设备别名失败")
         self.mqtt = MqttService()
 
         # MqttService 的信号源于 paho 网络线程；Qt 根据对象线程归属把槽调用
@@ -113,6 +119,45 @@ class AppController(QObject):
     def set_device_color(self, device_id: str, color: str) -> None:
         """更新单台设备的显示颜色并通知 UI。"""
         self.device_store.set_color(device_id, color)
+        self.devices_changed.emit()
+
+    def set_device_visibility(self, device_id: str, visible: bool) -> None:
+        """切换某设备曲线显隐。
+
+        隐藏=清空该设备内存曲线（历史已落库），之后新数据只写库不进内存；
+        再次显示则曲线从最新数据重新累积。持久化与曲线同步由 MainWindow 处理。
+        """
+        if not visible and self.recorder is not None:
+            # 先同步落库，确保清 RAM 前这段时间的样本已经进库，不丢数据。
+            try:
+                self.recorder.flush()
+            except Exception:
+                _LOG.exception("隐藏设备前同步落库失败")
+        self.device_store.set_visible(device_id, visible)
+        self.devices_changed.emit()
+
+    def set_all_devices_visible(self, visible: bool) -> None:
+        """批量切换全部设备显隐（“全部显示/全部隐藏”按钮）。"""
+        if not visible and self.recorder is not None:
+            # 隐藏前先同步落库，确保清各设备内存曲线前数据已进库，不丢数据。
+            try:
+                self.recorder.flush()
+            except Exception:
+                _LOG.exception("全部隐藏前同步落库失败")
+        self.device_store.set_all_visible(visible)
+        self.devices_changed.emit()
+
+    def set_device_alias(self, device_id: str, alias: str | None) -> None:
+        """设置设备别名：更新内存状态并持久化到数据库的 device_alias 表。
+
+        真实 id 始终不变（MQTT 匹配、samples 表都不动）；别名只影响界面与导出显示。
+        """
+        self.device_store.set_alias(device_id, alias)
+        if self.recorder is not None:
+            try:
+                self.recorder.set_alias(device_id, alias)
+            except Exception:  # 别名落库失败不能影响界面，仅记录
+                _LOG.exception("保存设备别名失败")
         self.devices_changed.emit()
 
     def remove_device(self, device_id: str) -> None:

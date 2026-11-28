@@ -197,6 +197,39 @@ class SqliteSampleRecorder:
             expired=age >= self.retention_days * 86400,
         )
 
+    # ------------------------------------------------------------------ 设备别名
+    def set_alias(self, device_id: str, alias: Optional[str]) -> None:
+        """保存或清除某设备的用户别名（真实 id 不变，仅存可读后缀名）。
+
+        别名与样本分开存储于 device_alias 表：改名不会改动任何历史样本，
+        因此不影响 MQTT 匹配与曲线数据的真实性；导出 Excel 时再查此表拼接显示名。
+        """
+        cleaned = (alias or "").strip()
+        with self._lock:
+            if self._conn is None:
+                return
+            with self._conn:
+                if cleaned:
+                    self._conn.execute(
+                        "INSERT INTO device_alias(device_id, alias) VALUES(?, ?) "
+                        "ON CONFLICT(device_id) DO UPDATE SET alias=excluded.alias",
+                        (device_id, cleaned),
+                    )
+                else:
+                    self._conn.execute(
+                        "DELETE FROM device_alias WHERE device_id=?", (device_id,)
+                    )
+
+    def get_aliases(self) -> dict[str, str]:
+        """读取全部设备别名，供启动时回灌到界面状态。"""
+        with self._lock:
+            if self._conn is None:
+                return {}
+            rows = self._conn.execute(
+                "SELECT device_id, alias FROM device_alias"
+            ).fetchall()
+        return {device_id: alias for device_id, alias in rows}
+
     # ------------------------------------------------------------------ 导出查询
     def list_device_ids(self) -> list[str]:
         """返回当前表中出现过的所有设备 id（去重、排序），供 Excel 导出选择。"""
@@ -296,7 +329,13 @@ class SqliteSampleRecorder:
             max_id = max_id_row[0] if max_id_row else None
 
             # 按设备分组读取，交给 Excel 写入器逐个 sheet 写出并标记越限行。
+            # 工作表名用「真实ID-别名」显示名，但查询仍用真实 id，统计/删除不受影响。
+            alias_rows = reader.execute(
+                "SELECT device_id, alias FROM device_alias"
+            ).fetchall()
+            alias_map = {device_id: alias for device_id, alias in alias_rows}
             sheets: dict[str, Iterator[tuple[float, float, str]]] = {}
+            titles: dict[str, str] = {}
             for device_id in device_ids:
                 if per_device_counts.get(device_id, 0) == 0:
                     continue
@@ -307,11 +346,16 @@ class SqliteSampleRecorder:
                     (device_id, start, end),
                 )
                 sheets[device_id] = excel_export.iter_device_rows(cursor)
+                alias = alias_map.get(device_id)
+                titles[device_id] = (
+                    f"{device_id}-{alias}" if alias else device_id
+                )
 
             written = excel_export.write_devices_to_excel(
                 target_path,
                 sheets,
                 max_rows=EXCEL_MAX_DATA_ROWS,
+                sheet_titles=titles,
             )
         finally:
             reader.close()
@@ -448,6 +492,10 @@ class SqliteSampleRecorder:
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS device_alias (
+                device_id TEXT PRIMARY KEY,
+                alias TEXT NOT NULL
             );
             """
         )

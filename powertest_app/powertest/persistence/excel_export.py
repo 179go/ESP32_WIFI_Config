@@ -51,6 +51,7 @@ def write_devices_to_excel(
     target_path: Path,
     sheets: "dict[str, Iterable[tuple[float, float, str]]]",
     max_rows: int,
+    sheet_titles: "dict[str, str] | None" = None,
 ) -> int:
     """把多台设备分别写入独立 sheet，返回写入的总数据行数（不含表头）。
 
@@ -58,6 +59,8 @@ def write_devices_to_excel(
     - target_path：输出文件路径。
     - sheets：{设备 id: 行迭代器}，每行按 (接收时间戳, 功率, 限值状态) 顺序。
     - max_rows：单 sheet 允许的最大数据行数（不含表头）。
+    - sheet_titles：可选的 {设备 id: 工作表名}；缺省用设备 id 本身。用于把用户
+      设置的别名拼进工作表名（「真实ID-别名」），而数据仍按真实 id 组织。
 
     write-only 模式无法回读单元格，因此对每行一次性填入时间字符串与「功率/状态」
     两个单元格，再对越限行整行施加填充样式——无需事后回写，仍保持流式低内存。
@@ -69,11 +72,22 @@ def write_devices_to_excel(
 
     over_limit_fill = PatternFill(fill_type="solid", start_color=_OVER_LIMIT_FILL,
                                   end_color=_OVER_LIMIT_FILL)
+    titles = sheet_titles or {}
+    used_titles: set[str] = set()
 
     workbook = Workbook(write_only=True)
     total_written = 0
     for device_id, rows in sheets.items():
-        sheet = workbook.create_sheet(title=device_id[:31] or "sheet")
+        # Excel 工作表名上限 31 字符且不能重复；按顺序去重，冲突时追加序号。
+        base = (titles.get(device_id) or device_id)[:31] or "sheet"
+        title = base
+        suffix = 2
+        while title in used_titles:
+            tag = f"~{suffix}"
+            title = base[: 31 - len(tag)] + tag
+            suffix += 1
+        used_titles.add(title)
+        sheet = workbook.create_sheet(title=title)
         sheet.append(list(EXCEL_HEADERS))
         written = 0
         for recv_time, power_w, limit_status in rows:

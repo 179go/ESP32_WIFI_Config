@@ -224,6 +224,31 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(self.recorder.export_excel(out, [], 0.0, 1000.0), 0)
         self.assertFalse(out.exists())
 
+    def test_alias_persisted_and_reloadable(self) -> None:
+        self._seed([("A", 1.0, 100.0)])
+        self.recorder.set_alias("A", "  一号机  ")  # 前后空格应被裁掉
+        self.assertEqual(self.recorder.get_aliases().get("A"), "一号机")
+        self.recorder.set_alias("A", "改个名")
+        self.assertEqual(self.recorder.get_aliases().get("A"), "改个名")
+        self.recorder.set_alias("A", "")  # 空别名 = 清除
+        self.assertNotIn("A", self.recorder.get_aliases())
+
+    def test_alias_used_as_excel_sheet_title(self) -> None:
+        # 别名只影响 Excel 的工作表名/显示，不改 samples 表里的真实 device_id。
+        self._seed([("A", 1.0, 100.0), ("A", 2.0, 200.0)])
+        self.recorder.set_alias("A", "一号机")
+        # 真实 id 未变，仍可按 A 查到数据。
+        self.assertEqual(self.recorder.list_device_ids(), ["A"])
+
+        out = Path(self._tmp.name) / "alias.xlsx"
+        written = self.recorder.export_excel(out, ["A"], 0.0, 10000.0, delete_exported=False)
+        self.assertEqual(written, 2)
+
+        from openpyxl import load_workbook
+        wb = load_workbook(out)
+        self.assertEqual(wb.sheetnames, ["A-一号机"])
+        wb.close()
+
     def test_legacy_six_column_table_is_migrated(self) -> None:
         # 手工建一个旧版 6 列库并插入一行，再让记录器打开，应迁移为 4 列且保留数据。
         legacy = Path(self._tmp.name) / "legacy.db"

@@ -5,8 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QGroupBox, QHBoxLayout, QHeaderView,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog,
+    QMenu, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from ..models import DeviceState
@@ -20,6 +20,8 @@ class DevicePanel(QGroupBox):
     device_selected = Signal(str)           # 选中的 device_id；空字符串表示取消高亮
     device_delete_requested = Signal(str)   # 请求删除指定设备的本地数据
     device_color_requested = Signal(str)    # 请求修改指定设备的曲线颜色
+    device_alias_changed = Signal(str, str)  # 设备被重命名：(device_id, 新后缀名)
+    all_visibility_requested = Signal(bool)  # “全部显示/全部隐藏”切换请求
 
     COLUMNS = ("显示", "颜色", "设备 ID", "状态", "当前功率", "上下限", "采样时间")
 
@@ -28,6 +30,7 @@ class DevicePanel(QGroupBox):
         # device_id → 固定表格行，后续刷新只更新单元格，不重建整张表。
         self._rows: dict[str, int] = {}
         self._selected_device_id: str | None = None
+        self._all_visible = True  # 记录“全部显示/全部隐藏”按钮的当前目标状态
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.setAlternatingRowColors(True)
@@ -43,26 +46,21 @@ class DevicePanel(QGroupBox):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
 
+        # 右键菜单：在“设备 ID”列提供重命名/删除设备。
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
+
         # itemClicked 每次点击都会触发，因此再次点击同一设备可以取消高亮；
         # itemSelectionChanged 在重复选中同一行时不会触发，不能满足切换需求。
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemClicked.connect(self._on_item_clicked)
         self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
 
-        show_all = QPushButton("全部显示")
-        hide_all = QPushButton("全部隐藏")
-        color_button = QPushButton("修改颜色")
-        delete_button = QPushButton("删除选中")
-        show_all.clicked.connect(lambda: self._set_all_visible(True))
-        hide_all.clicked.connect(lambda: self._set_all_visible(False))
-        delete_button.clicked.connect(self._request_delete_selected)
-        color_button.clicked.connect(self._request_color_selected)
+        self._toggle_all_button = QPushButton("全部隐藏")
+        self._toggle_all_button.clicked.connect(self._toggle_all_visibility)
 
         buttons = QHBoxLayout()
-        buttons.addWidget(show_all)
-        buttons.addWidget(hide_all)
-        buttons.addWidget(color_button)
-        buttons.addWidget(delete_button)
+        buttons.addWidget(self._toggle_all_button)
         buttons.addStretch(1)
         layout = QVBoxLayout(self)
         layout.addLayout(buttons)
@@ -141,7 +139,11 @@ class DevicePanel(QGroupBox):
                 status_item.setForeground(QColor(TEXT_MUTED))
 
             sample = state.latest
-            self.table.item(row, 2).setText(state.device_id)
+            # 设备 ID 列显示「真实ID-别名」；鼠标悬停仍能看到完整显示名。
+            display = state.display_name
+            id_item = self.table.item(row, 2)
+            id_item.setText(display)
+            id_item.setToolTip(f"真实 ID: {state.device_id}\n右键可重命名或删除")
             self.table.item(row, 4).setText(f"{sample.power_w:.2f} W" if sample else "—")
             limit_text = {
                 "normal": "正常", "high": "超过上限", "low": "低于下限"
@@ -180,23 +182,54 @@ class DevicePanel(QGroupBox):
             self._selected_device_id = device_id
             self.device_selected.emit(device_id)
 
-    def _request_delete_selected(self) -> None:
-        """将删除意图交给主窗口确认，本组件不直接删除业务数据。"""
-        if self._selected_device_id:
-            self.device_delete_requested.emit(self._selected_device_id)
-
-    def _request_color_selected(self) -> None:
-        if self._selected_device_id:
-            self.device_color_requested.emit(self._selected_device_id)
-
     def _on_item_double_clicked(self, item: QTableWidgetItem) -> None:
         """双击颜色列打开颜色选择；其他列保持原有选中行为。"""
         if item.column() == 1:
             device_id = self.table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
             self.device_color_requested.emit(device_id)
 
-    def _set_all_visible(self, visible: bool) -> None:
-        """逐行修改勾选框，复用单行显隐逻辑同步 DeviceStore 和曲线。"""
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            item.setCheckState(Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
+    def _on_context_menu(self, pos) -> None:
+        """在“设备 ID”列右键弹出重命名/删除菜单。"""
+        item = self.table.itemAt(pos)
+        if item is None or item.column() != 2:
+            return
+        row = item.row()
+        device_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        menu = QMenu(self.table)
+        rename_action = menu.addAction("重命名设备…")
+        delete_action = menu.addAction("删除设备")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is rename_action:
+            self._prompt_rename(device_id, self.table.item(row, 2).text())
+        elif chosen is delete_action:
+            self.device_delete_requested.emit(device_id)
+
+    def _prompt_rename(self, device_id: str, current_display: str) -> None:
+        """让用户输入可读后缀名；真实 id 保持不变，仅作为固定前缀。"""
+        # 已显示名去掉前缀后即为当前别名，作为编辑框初值。
+        current_alias = ""
+        if current_display.startswith(device_id + "-"):
+            current_alias = current_display[len(device_id) + 1:]
+        text, ok = QInputDialog.getText(
+            self, "重命名设备",
+            f"真实 ID：{device_id}\n请输入显示后缀名（留空则恢复为仅显示真实 ID）：",
+            text=current_alias,
+        )
+        if ok:
+            self.device_alias_changed.emit(device_id, text.strip())
+
+    def _toggle_all_visibility(self) -> None:
+        """在“全部显示/全部隐藏”之间切换，按钮文字始终表示下一步操作。"""
+        target = not self._all_visible
+        self._all_visible = target
+        # 屏蔽单行信号，避免逐设备触发 visibility_changed（隐藏时每台都 flush 数据库）；
+        # 统一改为发一次批量请求，由控制器一次性处理。
+        self.table.blockSignals(True)
+        try:
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                item.setCheckState(Qt.CheckState.Checked if target else Qt.CheckState.Unchecked)
+        finally:
+            self.table.blockSignals(False)
+        self.all_visibility_requested.emit(target)
+        self._toggle_all_button.setText("全部隐藏" if target else "全部显示")

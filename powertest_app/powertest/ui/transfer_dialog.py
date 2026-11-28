@@ -206,10 +206,15 @@ class TransferDialog(QDialog):
         desc.setWordWrap(True)
 
         # 设备多选：从数据库读取出现过的设备 id，默认全选。
+        # 真实 id 存入 UserRole 用于查询/删除；列表文字用「真实ID-别名」便于识别。
         self._device_list = QListWidget()
         self._device_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        aliases = self._recorder.get_aliases()
         for device_id in self._recorder.list_device_ids():
-            item = QListWidgetItem(device_id)
+            alias = aliases.get(device_id)
+            label = f"{device_id}-{alias}" if alias else device_id
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, device_id)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             self._device_list.addItem(item)
@@ -269,8 +274,9 @@ class TransferDialog(QDialog):
             self._device_list.item(i).setCheckState(state)
 
     def _selected_devices(self) -> list[str]:
+        # 返回真实 id（UserRole），而非带别名的显示文字，保证按真实 id 查询/删除数据。
         return [
-            self._device_list.item(i).text()
+            self._device_list.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self._device_list.count())
             if self._device_list.item(i).checkState() == Qt.CheckState.Checked
         ]

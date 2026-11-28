@@ -1,7 +1,11 @@
 {
   "permissions": {
     "allow": [
-      "WebSearch"
+      "WebSearch",
+      "Bash(powerenv/Scripts/python -m unittest discover -s tests)",
+      "Bash(cat)",
+      "Bash(powerenv/Scripts/python _gui3.py)",
+      "Bash(rm -f _gui3.py)"
     ]
   }
 }

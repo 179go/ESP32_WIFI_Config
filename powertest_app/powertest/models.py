@@ -81,6 +81,10 @@ class SampleBuffer:
         """返回可直接喂给 setData 的连续视图（零拷贝）。"""
         return self._x[:self._n], self._y[:self._n]
 
+    def reset(self) -> None:
+        """丢弃全部采样；不清内存，仅把长度归零，后续 append 从头复用缓冲。"""
+        self._n = 0
+
     def __len__(self) -> int:
         return self._n
 
@@ -98,13 +102,22 @@ class DeviceState:
     该对象会随 MQTT 消息更新，因此与 PowerSample 不同，不设置为 frozen。
     color_index 在设备首次出现时分配，之后不因刷新、隐藏或选中而变化。
     points 使用定长预分配的 SampleBuffer，避免长时间运行时内存无限增长。
+
+    alias 是用户自定义的显示后缀名（不含真实 id，真实 id 只用于 MQTT 匹配与落库）。
+    display_name 把「真实 id + 别名」拼成界面与 Excel 中展示的名字。
     """
 
     device_id: str
     color_index: int
     custom_color: Optional[str] = None  # 用户自定义的 #RRGGBB；None 使用默认调色板
+    alias: Optional[str] = None        # 用户设置的可读后缀名；None 表示未命名
     sample_revision: int = 0       # 每个真实样本递增，曲线据此只追加变化设备的数据
     online: Optional[bool] = None  # True=在线，False=离线，None=尚未收到明确状态
-    visible: bool = True           # 仅控制曲线显示，不影响数据继续采集
+    visible: bool = True           # 仅控制曲线显示；隐藏后新数据只存库、不进内存缓冲
     latest: Optional[PowerSample] = None
     points: SampleBuffer = field(default_factory=SampleBuffer)
+
+    @property
+    def display_name(self) -> str:
+        """界面/导出显示名：有别名时拼成「真实ID-别名」，否则就是真实 ID。"""
+        return f"{self.device_id}-{self.alias}" if self.alias else self.device_id

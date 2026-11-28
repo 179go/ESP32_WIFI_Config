@@ -21,6 +21,8 @@ class DeviceStore:
 
     def __init__(self) -> None:
         self._devices: OrderedDict[str, DeviceState] = OrderedDict()
+        # 真实 id → 别名 的持久化缓存：设备首次创建时据此自动带上历史别名。
+        self._alias_cache: dict[str, str] = {}
 
     @property
     def devices(self) -> tuple[DeviceState, ...]:
@@ -40,6 +42,7 @@ class DeviceStore:
         if state is not None:
             return state, False
         state = DeviceState(device_id=device_id, color_index=len(self._devices))
+        state.alias = self._alias_cache.get(device_id) or None
         self._devices[device_id] = state
         return state, True
 
@@ -48,12 +51,15 @@ class DeviceStore:
 
         收到实时功率本身说明设备正在通信，因此同步把状态标记为在线。
         历史点由固定容量的 SampleBuffer 自动淘汰最旧数据。
+        设备被隐藏（清除内存曲线）期间，新样本仍由记录器写入数据库，但不再进内存
+        缓冲——这正是“存库不进内存”的省 RAM 语义；再次显示后从最新数据重新画。
         """
         state, created = self._ensure(sample.device_id)
         state.online = True
         state.latest = sample
-        state.points.append(sample.timestamp, sample.power_w)
-        state.sample_revision += 1
+        if state.visible:
+            state.points.append(sample.timestamp, sample.power_w)
+            state.sample_revision += 1
         return state, created
 
     def apply_status(self, status: DeviceStatus) -> tuple[DeviceState, bool]:
@@ -69,10 +75,47 @@ class DeviceStore:
             state.custom_color = color
 
     def set_visible(self, device_id: str, visible: bool) -> None:
-        """只改变曲线可见性，不停止该设备的数据采集。"""
+        """切换曲线显隐。
+
+        取消勾选（隐藏）表示用户不再需要该设备的实时曲线：立即清空其内存缓冲，
+        之后新样本只写库不进内存（见 apply_sample）。重新勾选时缓冲为空，
+        曲线从最新数据重新累积，随即恢复显示。
+        """
         state = self._devices.get(device_id)
-        if state is not None:
-            state.visible = visible
+        if state is None:
+            return
+        state.visible = visible
+        if not visible:
+            state.points.reset()
+            state.sample_revision += 1  # 让已经变短的缓冲强制刷新一次曲线
+
+    def set_all_visible(self, visible: bool) -> None:
+        """批量切换显隐；隐藏时同样清空各设备内存缓冲。"""
+        for device_id in self._devices:
+            self.set_visible(device_id, visible)
+
+    def set_alias(self, device_id: str, alias: Optional[str]) -> bool:
+        """设置用户自定义后缀名；空/None 表示清除别名。返回是否命中设备。"""
+        state = self._devices.get(device_id)
+        if state is None:
+            return False
+        cleaned = (alias or "").strip()
+        state.alias = cleaned or None
+        if state.alias:
+            self._alias_cache[device_id] = state.alias
+        else:
+            self._alias_cache.pop(device_id, None)
+        return True
+
+    def seed_aliases(self, aliases: dict[str, str]) -> None:
+        """把已持久化的别名灌入缓存与现存设备。"""
+        for device_id, alias in aliases.items():
+            cleaned = (alias or "").strip()
+            if cleaned:
+                self._alias_cache[device_id] = cleaned
+            state = self._devices.get(device_id)
+            if state is not None and not state.alias:
+                state.alias = cleaned or None
 
     def remove(self, device_id: str) -> bool:
         """删除单台设备及其本地历史。
@@ -83,5 +126,9 @@ class DeviceStore:
         return self._devices.pop(device_id, None) is not None
 
     def clear(self) -> None:
-        """清除全部设备、状态和历史点；设备再次上报时会作为新设备创建。"""
+        """清除全部设备、状态和历史点；设备再次上报时会作为新设备创建。
+
+        别名缓存也一并清空，避免“清除数据”后再上报时凭空带回旧别名。
+        """
         self._devices.clear()
+        self._alias_cache.clear()

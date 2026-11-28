@@ -95,6 +95,18 @@ class PowerChart(QGroupBox):
         self._selected = device_id
         self.refresh(self._devices, fit_y=False)
 
+    def reset_device(self, device_id: str) -> None:
+        """把某设备曲线立即清空（隐藏=清内存时调用），不等待下一批数据。
+
+        清空内存缓冲后其 sample_revision 已被 device_store 递增，这里显式喂空数组，
+        避免旧曲线残留在图上直到该设备下次上报。
+        """
+        curve = self._curves.get(device_id)
+        if curve is None:
+            return
+        curve.setData(x=np.empty(0), y=np.empty(0))
+        self._rendered_revisions[device_id] = -1
+
     def clear(self) -> None:
         for curve in self._curves.values():
             self.chart.removeItem(curve)
@@ -141,10 +153,19 @@ class PowerChart(QGroupBox):
         for state in devices:
             if state.device_id not in self._curves:
                 curve = pg.PlotDataItem(connect="finite", name=state.device_id)
-                curve.setClipToView(True) # 只绘制落在视窗内的点
-                curve.setDownsampling(auto=True, method="peak") # pyqtgraph 按像素宽度自动 peak 降采样
                 self._curves[state.device_id] = curve
                 self.chart.addItem(curve)
+                # 必须在 addItem 之后再开启降采样/裁剪：PlotItem.addItem 会用 plot 的
+                # 菜单默认值调用 setDownsampling()/setClipToView()，把此前设好的项重置
+                # 为关闭，导致缩放时降采样与视窗裁剪全部失效、整段数据全量绘制而卡顿。
+                curve.setClipToView(True)   # 只绘制落在视窗内的点（放大/平移时大幅省点）
+                curve.setDownsampling(auto=True, method="peak")  # 按像素宽度自动 peak 降采样
+                # pyqtgraph 默认 autoDownsampleFactor=5，意为“每像素画约 5 个采样点”，
+                # 只有当每像素点数超过约 10 才真正降采样；而满缓冲(7200点)/屏宽≈8.4 点/像素
+                # 恰好低于该阈值，宽视野仍全量绘制。设为 1 表示“每像素 1 个采样点（peak 再取
+                # 峰/谷两值）”，既保留 min/max 包络不失真，又在缩小时间轴时把到几十万点降到
+                # 十几万点，滚动/缩放明显更顺。
+                curve.opts["autoDownsampleFactor"] = 1.0
             curve = self._curves[state.device_id]
 
             selected = state.device_id == self._selected

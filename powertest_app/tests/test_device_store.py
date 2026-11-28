@@ -55,6 +55,49 @@ class DeviceStoreTests(unittest.TestCase):
         # 左移后仍连续且严格递增，确认没有空洞或错位。
         self.assertTrue((x_values[1:] > x_values[:-1]).all())
 
+    def test_hidden_device_skips_memory_but_keeps_latest(self) -> None:
+        # 隐藏=清内存曲线：新样本不再进缓冲，但仍更新最新值（供表格显示）。
+        store = DeviceStore()
+        store.apply_sample(PowerSample("PWR-001", 1.0, None, 100.0, "normal"))
+        store.apply_sample(PowerSample("PWR-001", 2.0, None, 200.0, "normal"))
+        state = store.get("PWR-001")
+        self.assertEqual(len(state.points), 2)
+
+        store.set_visible("PWR-001", False)
+        self.assertEqual(len(state.points), 0)  # 隐藏即清空内存缓冲
+
+        store.apply_sample(PowerSample("PWR-001", 3.0, None, 300.0, "normal"))
+        self.assertEqual(len(state.points), 0)          # 隐藏期间不进内存
+        self.assertEqual(state.latest.power_w, 3.0)     # 最新值仍更新
+
+        store.set_visible("PWR-001", True)
+        store.apply_sample(PowerSample("PWR-001", 4.0, None, 400.0, "normal"))
+        self.assertEqual(len(state.points), 1)          # 重新显示后从最新开始累积
+
+    def test_alias_display_name_and_cache(self) -> None:
+        store = DeviceStore()
+        store.apply_status(DeviceStatus("PWR-001", True))
+        self.assertEqual(store.get("PWR-001").display_name, "PWR-001")
+
+        self.assertTrue(store.set_alias("PWR-001", "一号机"))
+        self.assertEqual(store.get("PWR-001").display_name, "PWR-001-一号机")
+
+        # 删除后再出现，别名应从缓存自动恢复。
+        store.remove("PWR-001")
+        store.apply_status(DeviceStatus("PWR-001", True))
+        self.assertEqual(store.get("PWR-001").display_name, "PWR-001-一号机")
+
+    def test_seed_aliases_and_set_all_visible(self) -> None:
+        store = DeviceStore()
+        store.apply_status(DeviceStatus("A", True))
+        store.apply_status(DeviceStatus("B", True))
+        store.seed_aliases({"A": "甲", "B": "乙"})
+        self.assertEqual(store.get("A").display_name, "A-甲")
+
+        store.set_all_visible(False)
+        self.assertFalse(store.get("A").visible)
+        self.assertFalse(store.get("B").visible)
+
 
 if __name__ == "__main__":
     unittest.main()
