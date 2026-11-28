@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Optional
 
-from .models import DeviceState, DeviceStatus, PowerSample
+from .models import DeviceState, DeviceStatus, PowerSample, SampleBuffer
 
 
 class DeviceStore:
@@ -26,8 +26,20 @@ class DeviceStore:
 
     @property
     def devices(self) -> tuple[DeviceState, ...]:
-        """返回当前设备对象的只读序列快照，供表格和曲线统一读取。"""
-        return tuple(self._devices.values())
+        """返回已加入监控的实时设备和历史设备，供表格与曲线使用。"""
+        return tuple(
+            state for state in self._devices.values()
+            if state.added or state.is_history
+        )
+
+    @property
+    def discovered_devices(self) -> tuple[DeviceState, ...]:
+        """全部实时注册设备，在线优先，离线/未知统一排在后面。"""
+        discovered = [state for state in self._devices.values() if not state.is_history]
+        return tuple(sorted(
+            discovered,
+            key=lambda state: (state.online is not True, state.display_name),
+        ))
 
     def get(self, device_id: str) -> Optional[DeviceState]:
         """按设备 ID 查询，不存在时返回 None。"""
@@ -57,7 +69,8 @@ class DeviceStore:
         state, created = self._ensure(sample.device_id)
         state.online = True
         state.latest = sample
-        if state.visible:
+        # 未加入监控或已隐藏的设备仍可正常接收并落库，但不占用实时曲线内存。
+        if state.added and state.visible:
             state.points.append(sample.timestamp, sample.power_w)
             state.sample_revision += 1
         return state, created
@@ -67,6 +80,18 @@ class DeviceStore:
         state, created = self._ensure(status.device_id)
         state.online = status.online
         return state, created
+
+    def add_devices(self, device_ids) -> int:
+        """把注册表中的实时设备加入监控；已删除设备可由此重新添加。"""
+        count = 0
+        for device_id in device_ids:
+            state = self._devices.get(device_id)
+            if state is None or state.is_history or state.added:
+                continue
+            state.added = True
+            state.visible = True
+            count += 1
+        return count
 
     def set_color(self, device_id: str, color: str) -> None:
         """保存用户为设备选择的自定义颜色，不改变默认颜色索引。"""
@@ -85,14 +110,43 @@ class DeviceStore:
         if state is None:
             return
         state.visible = visible
-        if not visible:
+        if not visible and not state.is_history:
+            # 实时设备隐藏可释放 RAM；静态历史数据保留，重新显示时无需重新导入。
             state.points.reset()
             state.sample_revision += 1  # 让已经变短的缓冲强制刷新一次曲线
 
+    def import_history_device(
+        self,
+        source_device_id: str,
+        alias: Optional[str],
+        samples: list[PowerSample],
+    ) -> DeviceState:
+        """创建或替换一条独立的历史设备曲线。
+
+        内部键使用 history:: 前缀，确保与正在采集的同名设备完全分离。
+        历史样本不调用 apply_sample，不修改在线状态，也不会被记录器再次写库。
+        """
+        internal_id = f"history::{source_device_id}"
+        state, _ = self._ensure(internal_id)
+        state.is_history = True
+        state.origin_device_id = source_device_id
+        state.alias = (alias or "").strip() or None
+        state.online = None
+        state.added = True
+        state.visible = True
+        # 历史导入按实际行数分配容量，避免默认 7200 点把所选时间段截断。
+        state.points = SampleBuffer(capacity=max(7200, len(samples)))
+        for sample in samples:
+            state.points.append(sample.timestamp, sample.power_w)
+        state.latest = samples[-1] if samples else None
+        state.sample_revision += 1
+        return state
+
     def set_all_visible(self, visible: bool) -> None:
         """批量切换显隐；隐藏时同样清空各设备内存缓冲。"""
-        for device_id in self._devices:
-            self.set_visible(device_id, visible)
+        for state in self._devices.values():
+            if state.added or state.is_history:
+                self.set_visible(state.device_id, visible)
 
     def set_alias(self, device_id: str, alias: Optional[str]) -> bool:
         """设置用户自定义后缀名；空/None 表示清除别名。返回是否命中设备。"""
@@ -118,12 +172,28 @@ class DeviceStore:
                 state.alias = cleaned or None
 
     def remove(self, device_id: str) -> bool:
-        """删除单台设备及其本地历史。
+        """实时设备仅移出监控，历史设备才真正从仓库删除。
 
-        删除只影响上位机显示；设备后续再次上报时仍会重新创建。
-        返回 True 表示设备存在并已删除，False 表示未找到。
+        实时设备仍保留在 discovered_devices 中，status 消息继续更新其在线状态，
+        后续可通过设备管理窗口重新加入，不会形成“误删后无法再接收”的死路。
         """
-        return self._devices.pop(device_id, None) is not None
+        state = self._devices.get(device_id)
+        if state is None:
+            return False
+        if state.is_history:
+            self._devices.pop(device_id, None)
+            return True
+        if not state.added:
+            return False
+        state.added = False
+        state.visible = False
+        state.points.reset()
+        state.sample_revision += 1
+        return True
+
+    def remove_many(self, device_ids) -> int:
+        """批量删除实时/历史设备，返回实际删除数量。"""
+        return sum(1 for device_id in device_ids if self.remove(device_id))
 
     def clear(self) -> None:
         """清除全部设备、状态和历史点；设备再次上报时会作为新设备创建。

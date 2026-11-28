@@ -35,6 +35,14 @@ def device_color(index: int, custom_color: str | None = None) -> QColor:
     return series_color(index)
 
 
+def set_button_action(button, action: str) -> None:
+    """设置切换按钮的动作颜色：success=连接/开始，danger=断开/停止/隐藏。"""
+    button.setProperty("action", action)
+    # Qt 动态属性变化后需要重新计算 QSS，否则文字变了但颜色可能不变。
+    button.style().unpolish(button)
+    button.style().polish(button)
+
+
 APP_STYLESHEET = f"""
 QWidget {{
     background: {PAGE};
@@ -70,6 +78,21 @@ QPushButton[primary="true"] {{
     color: white;
     border-color: {ACCENT};
     font-weight: 600;
+}}
+QPushButton[action="success"] {{
+    background: {ONLINE};
+    color: white;
+    border-color: {ONLINE};
+    font-weight: 600;
+}}
+QPushButton[action="danger"] {{
+    background: {OFFLINE};
+    color: white;
+    border-color: {OFFLINE};
+    font-weight: 600;
+}}
+QPushButton[action="success"]:hover, QPushButton[action="danger"]:hover {{
+    border-color: {TEXT_PRIMARY};
 }}
 QLineEdit, QSpinBox, QComboBox {{
     background: {SURFACE};

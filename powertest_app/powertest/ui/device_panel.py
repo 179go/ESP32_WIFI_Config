@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import DeviceState
-from ..theme import OFFLINE, ONLINE, TEXT_MUTED, device_color
+from ..theme import OFFLINE, ONLINE, TEXT_MUTED, device_color, set_button_action
 
 
 class DevicePanel(QGroupBox):
@@ -18,10 +18,11 @@ class DevicePanel(QGroupBox):
 
     visibility_changed = Signal(str, bool)  # device_id、是否显示曲线
     device_selected = Signal(str)           # 选中的 device_id；空字符串表示取消高亮
-    device_delete_requested = Signal(str)   # 请求删除指定设备的本地数据
+    device_delete_requested = Signal(list)    # 批量删除选中的实时/历史设备 ID 列表
     device_color_requested = Signal(str)    # 请求修改指定设备的曲线颜色
     device_alias_changed = Signal(str, str)  # 设备被重命名：(device_id, 新后缀名)
     all_visibility_requested = Signal(bool)  # “全部显示/全部隐藏”切换请求
+    manage_devices_requested = Signal()       # 打开设备发现/添加管理窗口
 
     COLUMNS = ("显示", "颜色", "设备 ID", "状态", "当前功率", "上下限", "采样时间")
 
@@ -35,7 +36,7 @@ class DevicePanel(QGroupBox):
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         # 设备数量达到 50 台时保持表格自身滚动，不把整个窗口无限撑高。
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -57,9 +58,13 @@ class DevicePanel(QGroupBox):
         self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
 
         self._toggle_all_button = QPushButton("全部隐藏")
+        set_button_action(self._toggle_all_button, "danger")
         self._toggle_all_button.clicked.connect(self._toggle_all_visibility)
+        self.manage_button = QPushButton("设备管理")
+        self.manage_button.clicked.connect(self.manage_devices_requested)
 
         buttons = QHBoxLayout()
+        buttons.addWidget(self.manage_button)
         buttons.addWidget(self._toggle_all_button)
         buttons.addStretch(1)
         layout = QVBoxLayout(self)
@@ -128,7 +133,10 @@ class DevicePanel(QGroupBox):
             # 状态同时提供图形符号和文字，不只依赖红绿颜色区分。
             online = state.online
             status_item = self.table.item(row, 3)
-            if online is True:
+            if state.is_history:
+                status_item.setText("◆ 历史")
+                status_item.setForeground(QColor(TEXT_MUTED))
+            elif online is True:
                 status_item.setText("● 在线")
                 status_item.setForeground(QColor(ONLINE))
             elif online is False:
@@ -143,7 +151,13 @@ class DevicePanel(QGroupBox):
             display = state.display_name
             id_item = self.table.item(row, 2)
             id_item.setText(display)
-            id_item.setToolTip(f"真实 ID: {state.device_id}\n右键可重命名或删除")
+            if state.is_history:
+                id_item.setToolTip(
+                    f"历史导入设备\n来源设备 ID: {state.origin_device_id}\n"
+                    "与同名实时设备使用独立曲线"
+                )
+            else:
+                id_item.setToolTip(f"真实 ID: {state.device_id}\n右键可重命名或删除")
             self.table.item(row, 4).setText(f"{sample.power_w:.2f} W" if sample else "—")
             limit_text = {
                 "normal": "正常", "high": "超过上限", "low": "低于下限"
@@ -163,6 +177,15 @@ class DevicePanel(QGroupBox):
     def selected_device(self) -> str | None:
         """返回逻辑选中设备；取消高亮后不再依赖 currentRow。"""
         return self._selected_device_id
+
+    def selected_devices(self) -> list[str]:
+        """返回当前多选行，去重且保持界面顺序。"""
+        result = []
+        for index in self.table.selectionModel().selectedRows():
+            device_id = self.table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            if device_id not in result:
+                result.append(device_id)
+        return result
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         """只有用户改变第 0 列勾选状态时才向外发送显隐事件。"""
@@ -189,20 +212,28 @@ class DevicePanel(QGroupBox):
             self.device_color_requested.emit(device_id)
 
     def _on_context_menu(self, pos) -> None:
-        """在“设备 ID”列右键弹出重命名/删除菜单。"""
+        """右键支持单台重命名和单台/多台批量删除。"""
         item = self.table.itemAt(pos)
         if item is None or item.column() != 2:
             return
         row = item.row()
         device_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        selected = self.selected_devices()
+        # 在未选中的行上右键时，先把该行作为唯一选择，符合常见桌面交互。
+        if device_id not in selected:
+            self.table.clearSelection()
+            self.table.selectRow(row)
+            selected = [device_id]
+
         menu = QMenu(self.table)
         rename_action = menu.addAction("重命名设备…")
-        delete_action = menu.addAction("删除设备")
+        rename_action.setEnabled(len(selected) == 1)
+        delete_action = menu.addAction(f"删除选中设备（{len(selected)} 台）")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen is rename_action:
+        if chosen is rename_action and len(selected) == 1:
             self._prompt_rename(device_id, self.table.item(row, 2).text())
         elif chosen is delete_action:
-            self.device_delete_requested.emit(device_id)
+            self.device_delete_requested.emit(selected)
 
     def _prompt_rename(self, device_id: str, current_display: str) -> None:
         """让用户输入可读后缀名；真实 id 保持不变，仅作为固定前缀。"""
@@ -233,3 +264,6 @@ class DevicePanel(QGroupBox):
             self.table.blockSignals(False)
         self.all_visibility_requested.emit(target)
         self._toggle_all_button.setText("全部隐藏" if target else "全部显示")
+        set_button_action(
+            self._toggle_all_button, "danger" if target else "success"
+        )
