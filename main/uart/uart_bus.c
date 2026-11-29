@@ -195,9 +195,9 @@ esp_err_t uart_bus_init(void)
     }
 
     /* ---- 第 1 步:参数配置(115200 8N1,禁用流控)----
-     * 禁用流控的原因:UART1 默认 CTS/RTS 是 GPIO20/19,
-     * 这两个脚在板上被 USB2(芯片原生 USB 的 D-/D+)占用,
-     * 若开启流控会产生引脚冲突;且回显业务也不需要流控 */
+     * 禁用流控的原因:排针只引出 TX/RX,回显业务也不需要流控。
+     * 注意经典 ESP32 的 UART1 默认引脚 GPIO9/10 接片内 SPI Flash,
+     * 所以引脚必须显式改到空闲的 GPIO4/5(见下面 uart_set_pin)。 */
     const uart_config_t cfg = {
         .baud_rate = UART_BUS_BAUD_RATE,     /* 波特率 115200 */
         .data_bits = UART_DATA_8_BITS,       /* 8 数据位 */

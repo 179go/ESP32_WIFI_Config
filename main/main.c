@@ -6,7 +6,7 @@
  * 【程序职责全景】
  *   本程序是一台"配网门户"设备,启动后提供:
  *   1. 业务串口 UART1(排针 GPIO4/5):接收外部消息并回显;
- *   2. WiFi 热点(ESP32S3-Setup,永远在线):手机连上热点即进入配网页;
+ *   2. WiFi 热点(ESP32-Setup,永远在线):手机连上热点即进入配网页;
  *   3. 配网页面:扫描 WiFi / 输密码连接 / 历史一键重连 / 显示当前网络;
  *   4. NAPT 网络共享:连接热点的手机可借 ESP 上网。
  *
@@ -114,7 +114,7 @@ void app_main(void)
 
     /* ================= 5. WiFi(AP+STA+NAPT+历史自动连接) ================= */
     /* wifi_mgr_init 内部完成:
-     *   - 热点 ESP32S3-Setup 上线(永远在线);
+     *   - 热点 ESP32-Setup 上线(永远在线);
      *   - STA 空配置待命;
      *   - 若历史有记录,自动连接最近一条;
      *   - 开启 NAPT,热点用户可借 ESP 上网 */
@@ -131,12 +131,12 @@ void app_main(void)
 
     /* ================= 8. 启动横幅 ================= */
     /* 纯内容输出,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
-     * console 当前双通道输出(USB1=UART0, USB2=USB-Serial-JTAG),两边均可见 */
+     * console 走 UART0(板载 CH343P),经典 ESP32 没有 USB-Serial-JTAG 通道 */
     ESP_LOGI(TAG, "setup portal ready at http://192.168.4.1");
 
     printf("\n"
            "========================================\n"
-           " ESP32-S3 Wi-Fi Setup Portal\n"
+           " ESP32 Wi-Fi Setup Portal\n"
            " AP : %s (http://192.168.4.1)\n"
            " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200\n"
            "========================================\n\n",

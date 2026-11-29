@@ -4,16 +4,16 @@ This file provides guidance to Codex (claude.ai/code) when working with code in 
 
 ## Project overview
 
-ESP32-S3 firmware built with ESP-IDF. The device keeps an open setup AP (`ESP32S3-Setup-<12-digit MAC>`) online while its STA interface connects to a user's router. A browser portal configures personal or WPA2/WPA3-Enterprise Wi-Fi, and NAPT can share the STA connection with AP clients. The existing build was generated with ESP-IDF 5.5.6.
+ESP32 firmware for the ESP32-WROOM-32E-N4 (classic ESP32, 4 MB flash, no PSRAM), built with ESP-IDF 5.4.1. The device keeps an open setup AP (`ESP32-Setup-<12-digit MAC>`) online while its STA interface connects to a user's router. A browser portal configures personal or WPA2/WPA3-Enterprise Wi-Fi, and NAPT can share the STA connection with AP clients.
 
-The real entry point is `main/main.c`; much of `README.md` is still the inherited Hello World template. Its USB/UART console section is applicable: logs use UART0 at 115200 baud, with USB Serial/JTAG as a secondary console.
+The real entry point is `main/main.c`; much of `README.md` is still the inherited Hello World template. Console output uses UART0 at 115200 baud; the classic ESP32 has no native USB or USB Serial/JTAG console.
 
 ## Build, flash, and monitor
 
 Run these from a shell with the ESP-IDF environment exported (`IDF_PATH` and `idf.py` available):
 
 ```bash
-idf.py set-target esp32s3   # needed for a fresh tree or target change; regenerates sdkconfig
+idf.py set-target esp32     # needed for a fresh tree or target change; regenerates sdkconfig
 idf.py build
 idf.py -p COMx flash monitor
 idf.py -p COMx monitor      # monitor only; exit with Ctrl+]
@@ -21,7 +21,7 @@ idf.py menuconfig
 idf.py fullclean
 ```
 
-Replace `COMx` with the actual port. USB1/CH343P is the usual UART0 flashing and logging connection; native USB Serial/JTAG on USB2 may enumerate as a different port.
+Replace `COMx` with the actual port. USB1/CH343P (UART0) is the only flashing and logging connection; the classic ESP32 has no native USB, so USB2 cannot enumerate a port.
 
 `main/CMakeLists.txt` also builds a SPIFFS image from `storage/`, and `FLASH_IN_PROJECT` includes it in normal project flashing. Thus changing `storage/index.html` requires rebuilding and flashing, not just resetting the device.
 
@@ -29,7 +29,7 @@ Replace `COMx` with the actual port. USB1/CH343P is the usual UART0 flashing and
 
 There is no maintained automated test suite for the current application. `pytest_hello_world.py` is an inherited template whose tests expect `Hello world!`; it does not test this firmware and should not be treated as a passing/failing project check without rewriting it.
 
-Validation is currently hardware-based: connect to `ESP32S3-Setup-<12-digit MAC>`, open `http://192.168.4.1`, scan and connect to a network, then check status updates, saved-network reconnection, and the periodic `[NET]` console probe.
+Validation is currently hardware-based: connect to `ESP32-Setup-<12-digit MAC>`, open `http://192.168.4.1`, scan and connect to a network, then check status updates, saved-network reconnection, and the periodic `[NET]` console probe.
 
 ## Architecture
 
@@ -37,13 +37,15 @@ Validation is currently hardware-based: connect to `ESP32S3-Setup-<12-digit MAC>
 
 `app_main()` performs initialization in dependency order:
 
-1. NVS, including erase/reinitialize recovery for incompatible or full NVS pages.
-2. SPIFFS at `/storage`, backed by the `storage` partition.
-3. Wi-Fi AP+STA, saved-history loading, automatic connection, and NAPT.
-4. The HTTP portal.
-5. The periodic Internet connectivity task.
+1. The UART1 echo module (`uart_bus_init`).
+2. NVS, including erase/reinitialize recovery for incompatible or full NVS pages.
+3. Device configuration and the periodic power-sampling task.
+4. SPIFFS at `/storage`, backed by the `storage` partition.
+5. Wi-Fi AP+STA, saved-history loading, automatic connection, and NAPT.
+6. Time service, MQTT reporting, and the HTTP portal.
+7. The periodic Internet connectivity task.
 
-Startup failures are generally fatal through `ESP_ERROR_CHECK`; NAPT enablement is intentionally warning-only so the setup portal still works without Internet sharing. The UART1 echo module exists in `uart_bus.c`, but its `uart_bus_init()` call is currently commented out in `app_main()`.
+Startup failures are generally fatal through `ESP_ERROR_CHECK`; NAPT enablement is intentionally warning-only so the setup portal still works without Internet sharing.
 
 ### Wi-Fi state and concurrency
 
@@ -76,8 +78,8 @@ The browser in `storage/index.html` polls `/status` every 2.5 seconds and calls 
 
 ## Configuration constraints
 
-- The target is ESP32-S3 with 16 MB flash and the custom `partitions.csv` layout. The layout contains factory and two OTA app slots plus a 2 MB SPIFFS partition.
-- `sdkconfig.defaults` selects the custom partition table, 16 MB flash, and lwIP forwarding/NAPT. Defaults are applied when generating a new `sdkconfig`; changing them does not automatically update an existing `sdkconfig`—use `menuconfig` or regenerate configuration deliberately.
+- The target is ESP32-WROOM-32E with 4 MB flash and the custom `partitions.csv` layout. The layout is a single `factory` app (2 MB) plus a ~1.94 MB SPIFFS partition; there are no OTA slots, so firmware updates require flashing over UART.
+- `sdkconfig.defaults` selects the custom partition table, 4 MB flash, and lwIP forwarding/NAPT. Defaults are applied when generating a new `sdkconfig`; changing them does not automatically update an existing `sdkconfig`—use `menuconfig` or regenerate configuration deliberately.
 - SPIFFS uses `format_if_mount_failed = false`; a missing or corrupt web partition is a startup error rather than something to silently format away.
 - AP identity/capacity, connection timeouts, retry counts, and history limits are defined in `wifi_mgr.h`.
 - `.clangd` expects `build/compile_commands.json`; run an ESP-IDF build after a clean checkout to restore IDE code intelligence.

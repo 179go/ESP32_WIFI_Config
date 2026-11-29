@@ -849,7 +849,7 @@ esp_err_t wifi_mgr_init(void)
 
     /* ---- 5. 配置热点:固定前缀 + 12 位 STA MAC,开放网络 ----
      * 与 device_config 的 device_id 使用同一个 MAC,便于热点和 MQTT 数据对应。
-     * 例:ESP32S3-Setup-A4CF12E89A10,总长度 26 字节,小于 SSID 上限。 */
+     * 例:ESP32-Setup-A4CF12E89A10,总长度 24 字节,小于 SSID 上限。 */
     uint8_t mac[6];
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
     snprintf(s_ap_ssid, sizeof(s_ap_ssid), "%s-%02X%02X%02X%02X%02X%02X",

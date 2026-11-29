@@ -7,14 +7,22 @@ Starts a FreeRTOS task to print "Hello World".
 
 (See the README.md file in the upper level 'examples' directory for more information about examples.)
 
+## 芯片与 Flash 配置
+
+当前目标芯片为 **ESP32-WROOM-32E-N4**（经典 ESP32，4 MB Quad SPI Flash，无 PSRAM）：
+
+- `sdkconfig.defaults` 选择 4 MB Flash，目标由 `idf.py set-target esp32` 生成。
+- `partitions.csv` 为单 `factory` 布局，不再包含 OTA 分区：nvs 0x9000、phy_init 0xF000、factory 0x10000（2 MB）、storage 0x210000（约 1.94 MB SPIFFS），合计 4 MB。
+- 没有 OTA 分区后，固件更新只能通过串口重新烧录。
+
 ## 串口日志与 USB 接口
 
-本项目的 `ESP_LOGI`、`ESP_LOGW`、`ESP_LOGE` 等 ESP-IDF 日志宏，以及 `printf()` 输出，都会通过 ESP-IDF 控制台输出。当前 `sdkconfig` 配置主控制台为 **UART0，115200 baud**，并启用了 **USB Serial/JTAG 辅助控制台**（见 `CONFIG_ESP_CONSOLE_UART_NUM=0`、`CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200` 和 `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`）。应用日志代码目前主要使用 `ESP_LOGx` 宏；`snprintf()` 仅用于格式化缓冲区，不会自行输出到串口。
+本项目的 `ESP_LOGI`、`ESP_LOGW`、`ESP_LOGE` 等 ESP-IDF 日志宏，以及 `printf()` 输出，都会通过 ESP-IDF 控制台输出。当前控制台为 **UART0，115200 baud**（`CONFIG_ESP_CONSOLE_UART_NUM=0`、`CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200`）。经典 ESP32 没有 USB Serial/JTAG，因此日志/下载只能走 UART0。
 
 本项目目录中的 `原理图.pdf` 显示开发板有两个 USB-C 接口：
 
-- **USB1** 接到 CH343P USB 转串口芯片，再连接 ESP32-S3 的 UART0。电脑上通常会出现一个 COM 端口。这是传统串口日志/下载接口。
-- **USB2** 连接 ESP32-S3 原生 USB D+/D−，可用于 USB OTG/USB Serial-JTAG 等原生 USB 功能；它不是 CH343P 转出来的 UART COM 口。
+- **USB1** 接到 CH343P USB 转串口芯片，再连接 ESP32 的 UART0。电脑上通常会出现一个 COM 端口。这是当前唯一可用的串口日志/下载接口。
+- **USB2** 原本连接 ESP32-S3 原生 USB D+/D−；换成经典 ESP32 后芯片没有原生 USB，该接口不能用于 USB Serial/JTAG、下载或日志。
 
 通常用接在 **USB1** 的 COM 端口查看 UART0 日志：
 
@@ -28,9 +36,7 @@ idf.py -p COMx monitor
 idf.py -p COMx flash monitor
 ```
 
-退出监视器按 `Ctrl+]`。如果用 USB2，则需要主机识别 ESP32-S3 原生 USB Serial/JTAG 设备，并选择它枚举出的端口；实际端口名会因 Windows 驱动和连接方式而异。若 USB2 上没有日志，先使用 USB1 的 CH343P/UART0 接口核对输出，再检查 `menuconfig` 的 `Component config → ESP System Settings → Channel for console output` 配置。
-
-注意：日志输出控制台与下载接口可以是不同路径。`idf.py monitor` 必须指定电脑上对应的端口；`ESP_LOGI` 本身不固定绑定某一个 USB 插座，它跟随当前 ESP-IDF 控制台配置。
+退出监视器按 `Ctrl+]`。若没有日志，先检查 USB1/CH343P 的 COM 口是否枚举成功，再检查 `menuconfig` 的 `Component config → ESP System Settings → Channel for console output` 是否为 UART0。
 
 ## How to use example
 
@@ -44,7 +50,7 @@ Select the instructions depending on Espressif chip installed on your developmen
 
 ## Example folder contents
 
-The project **hello_world** contains one source file in C language [hello_world_main.c](main/hello_world_main.c). The file is located in folder [main](main).
+The project entry point is [main.c](main/main.c). Other modules live under [main](main).
 
 ESP-IDF projects are built using CMake. The project build configuration is contained in `CMakeLists.txt` files that provide set of directives and instructions describing the project's source files and targets (executable, library, or both).
 
