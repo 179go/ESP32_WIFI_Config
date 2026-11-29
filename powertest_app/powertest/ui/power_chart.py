@@ -4,6 +4,8 @@
 - 用户缩放与数据追加分开处理，不重建 ViewBox；Y 用户缩放范围不被重置。
 - 暂停后可自由查看历史；运行时新数据会将右端移动到最新采样。
 - X/Y 使用真实数据坐标，刻度由 pyqtgraph 按当前视窗动态生成。
+- 底部时间轴在日粒度刻度显示月-日（跨年补年份），轴标签始终显示可见日期范围，
+  避免导入历史数据后无法判断曲线属于哪一天。
 """
 
 from __future__ import annotations
@@ -20,6 +22,47 @@ from PySide6.QtWidgets import QGroupBox, QToolTip, QVBoxLayout
 from ..history_lod import budget_for_width
 from ..models import DeviceState
 from ..theme import BORDER, SURFACE, TEXT_MUTED, TEXT_PRIMARY, device_color
+
+
+class _HistoryDateAxis(pg.DateAxisItem):
+    """日期轴：日粒度刻度显示月-日，跨年时显示完整年月日。
+
+    pyqtgraph 默认的日刻度格式是 '%d'（月-日缩放级别）和 '%a %d'（日内级别），
+    而小时/分钟/秒级别只输出 %H:%M[:%S]。因此单日视窗里完全没有月/日/年，
+    导入历史数据后分辨不出是哪一天。这里只改写日粒度刻度；更细刻度的日期由
+    底部轴标签（format_time_span 输出的可见日期范围）兜底。
+    """
+
+    _DAY_FORMATS = ("%d", "%a %d")
+
+    def tickStrings(self, values, scale, spacing):
+        strings = super().tickStrings(values, scale, spacing)
+        tick_spec = next(
+            (spec for spec in self.zoomLevel.tickSpecs if spec.spacing == spacing),
+            None,
+        )
+        if tick_spec is None or tick_spec.format not in self._DAY_FORMATS:
+            return strings
+        try:
+            dates = [datetime.fromtimestamp(value) for value in values]
+        except (OverflowError, OSError, ValueError):
+            return strings
+        cross_year = len({date.year for date in dates}) > 1
+        fmt = "%Y-%m-%d" if cross_year else "%m-%d"
+        return [date.strftime(fmt) for date in dates]
+
+
+def format_time_span(x0: float, x1: float) -> str:
+    """把可见时间范围格式化为底部轴标签文字，始终包含年月日。"""
+    if not (math.isfinite(x0) and math.isfinite(x1)) or x1 <= x0:
+        return "时间"
+    start = datetime.fromtimestamp(x0)
+    end = datetime.fromtimestamp(x1)
+    if start.date() == end.date():
+        return f"时间 · {start:%Y-%m-%d}"
+    if start.year == end.year:
+        return f"时间 · {start:%Y-%m-%d} ~ {end:%m-%d}"
+    return f"时间 · {start:%Y-%m-%d} ~ {end:%Y-%m-%d}"
 
 
 class PowerChart(QGroupBox):
@@ -40,9 +83,10 @@ class PowerChart(QGroupBox):
         self._y_user_zoomed = False
         self._last_range: tuple[tuple[float, float], tuple[float, float]] | None = None
         self._rendered_revisions: dict[str, int] = {}
+        self._time_label_text = "时间"
 
         # ---------------- 绘图区 ----------------
-        axis = pg.DateAxisItem(orientation="bottom")
+        axis = _HistoryDateAxis(orientation="bottom")
         self.chart = pg.PlotWidget(axisItems={"bottom": axis}, background=SURFACE)
         self.chart.setMinimumSize(520, 360)
         self.chart.showGrid(x=False, y=True, alpha=0.28)
@@ -135,6 +179,7 @@ class PowerChart(QGroupBox):
         self._selected = None
         self._time_window = 0.0
         self._y_user_zoomed = False
+        self._update_time_label("时间")
 
     def shutdown(self) -> None:
         self._view_debounce.stop()
@@ -223,6 +268,11 @@ class PowerChart(QGroupBox):
                 # 峰/谷两值）”，既保留 min/max 包络不失真，又在缩小时间轴时把到几十万点降到
                 # 十几万点，滚动/缩放明显更顺。
                 curve.opts["autoDownsampleFactor"] = 1.0
+                # 关闭曲线抗锯齿：QPainter 抗锯齿光栅化的成本与线段覆盖的像素数
+                # 成正比，Y 轴拉高时同样的点数会覆盖几十倍像素而明显卡顿（实测
+                # 同数据同 X 视图仅拉高 Y：~300ms/帧 → 关闭后 ~6ms/帧）。峰值包络
+                # 本身密集，关闭抗锯齿观感几乎无差别；坐标轴/文字不受影响。
+                curve.opts["antialias"] = False
             curve = self._curves[state.device_id]
 
             selected = state.device_id == self._selected
@@ -309,6 +359,7 @@ class PowerChart(QGroupBox):
                 return
             self.chart.setXRange(latest - span, latest, padding=0)
         self._remember_range()
+        self._update_time_label()
 
     def _fit_y_to_visible_data(self) -> None:
         """仅在用户未手动缩放 Y 时适配可见数据；用户缩放后绝不自动重置。"""
@@ -344,6 +395,15 @@ class PowerChart(QGroupBox):
         x_range, y_range = self.chart.getPlotItem().getViewBox().viewRange()
         self._last_range = (tuple(x_range), tuple(y_range))
 
+    def _update_time_label(self, text: str | None = None) -> None:
+        """底部轴标签始终显示可见日期范围；text 显式传入用于清空时复位。"""
+        if text is None:
+            x_range = self.chart.getPlotItem().getViewBox().viewRange()[0]
+            text = format_time_span(float(x_range[0]), float(x_range[1]))
+        if text != self._time_label_text:
+            self._time_label_text = text
+            self.chart.setLabel("bottom", text, color=TEXT_PRIMARY)
+
     def _on_user_zoom(self, *_args) -> None:
         """缩放事件只记录新 xSpan 和 Y 自定义状态，不固定旧的 X 视窗位置。"""
         x_range, y_range = self.chart.getPlotItem().getViewBox().viewRange()
@@ -365,6 +425,7 @@ class PowerChart(QGroupBox):
             if y_changed:
                 self._y_user_zoomed = True
         self._remember_range()
+        self._update_time_label()
         # 仅 X 视窗变化才需要重新选层；运行态保持概览，避免与实时跟随冲突。
         if x_changed and not self._running:
             self._view_debounce.start()

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from .config_store import ConfigStore, normalize_topics
 from .device_store import DeviceStore
@@ -63,6 +63,14 @@ class AppController(QObject):
         self.history_lod.updated.connect(self._on_history_updated)
         # internal_id → 当前已显示数据的去重键（概览或窗口代次），避免重复 setData。
         self._history_key: dict[str, tuple] = {}
+        # 暂停态才启用历史窗口换挡；进入运行时置 False，丢弃迟到的窗口结果。
+        self._history_interactive = True
+        # 一批异步查询结果合并成一次刷新，避免 N 台设备触发 N×(N 曲线) 的重绘。
+        self._history_pending: set[str] = set()
+        self._history_flush_timer = QTimer(self)
+        self._history_flush_timer.setSingleShot(True)
+        self._history_flush_timer.setInterval(40)
+        self._history_flush_timer.timeout.connect(self._flush_history_updates)
 
         # MqttService 的信号源于 paho 网络线程；Qt 根据对象线程归属把槽调用
         # 排队到主线程，因此下面的设备仓库更新不需要网络锁。
@@ -215,6 +223,7 @@ class AppController(QObject):
         requests 为 [(internal_id, x0, x1, budget)]；仅在有设备数据实际变化时
         发一次 history_display_changed，由曲线按 id 定向重绘。
         """
+        self._history_interactive = True
         changed: list[str] = []
         for internal_id, x0, x1, budget in requests:
             plan = self.history_lod.resolve(
@@ -237,20 +246,40 @@ class AppController(QObject):
         self._history_key[internal_id] = plan.key
         return True
 
-    def _on_history_updated(self, internal_id: str, x, y, key) -> None:
-        """异步窗口查询完成：按代次键去重后换入缓冲并通知曲线重绘。"""
-        if self._history_key.get(internal_id) == key:
+    def _on_history_updated(self, internal_id: str, _x, _y, _key) -> None:
+        """异步窗口查询完成：先并入待刷新集合，用短定时器合并成一次整图刷新。
+
+        多台设备同时回查时逐台 refresh 会变成 O(设备²) 的重复 Y 适配与重绘；
+        这里只记录“哪台变了”，到期后统一按最新视图重新规划并一次性发出。
+        """
+        if not self._history_interactive:
             return
-        state = self.device_store.get(internal_id)
-        if state is None or not state.is_history:
+        self._history_pending.add(internal_id)
+        if not self._history_flush_timer.isActive():
+            self._history_flush_timer.start()
+
+    def _flush_history_updates(self) -> None:
+        """把本批异步结果合并应用；按最新视图重新规划，天然丢弃乱序/过期结果。"""
+        pending = self._history_pending
+        self._history_pending = set()
+        if not self._history_interactive:
             return
-        state.points = SampleBuffer.from_arrays(x, y)
-        state.sample_revision += 1
-        self._history_key[internal_id] = key
-        self.history_display_changed.emit([internal_id])
+        changed: list[str] = []
+        for internal_id in pending:
+            plan = self.history_lod.current_plan(internal_id)
+            if plan is None or self._history_key.get(internal_id) == plan.key:
+                continue
+            if self._apply_history_plan(internal_id, plan):
+                changed.append(internal_id)
+        if changed:
+            self.history_display_changed.emit(changed)
 
     def restore_history_overviews(self) -> None:
         """恢复运行时：所有历史设备回到概览，避免窗口数据被实时跟随误用。"""
+        # 进入运行态后忽略历史换挡，防止迟到的窗口结果覆盖刚恢复的概览。
+        self._history_interactive = False
+        self._history_flush_timer.stop()
+        self._history_pending.clear()
         changed: list[str] = []
         for state in self.device_store.devices:
             if not state.is_history:
@@ -279,6 +308,7 @@ class AppController(QObject):
             # 历史设备的查询源与去重键一并移除，在途查询结果会被代次检查丢弃。
             self.history_lod.remove(device_id)
             self._history_key.pop(device_id, None)
+            self._history_pending.discard(device_id)
         count = self.device_store.remove_many(device_ids)
         if count:
             self.devices_changed.emit()
@@ -290,6 +320,8 @@ class AppController(QObject):
 
     def clear_devices(self) -> None:
         """清空设备仓库，随后由 MainWindow 同步清空表格和曲线。"""
+        self._history_flush_timer.stop()
+        self._history_pending.clear()
         self.history_lod.clear()
         self._history_key.clear()
         self.device_store.clear()
@@ -344,6 +376,7 @@ class AppController(QObject):
 
     def shutdown(self) -> None:
         """主窗口关闭时释放 MQTT 网络线程、历史查询线程与数据库写入线程。"""
+        self._history_flush_timer.stop()
         self.history_lod.shutdown()
         self.mqtt.shutdown()
         if self.recorder is not None:

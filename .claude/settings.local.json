@@ -5,7 +5,13 @@
       "Bash(powerenv/Scripts/python -m unittest discover -s tests)",
       "Bash(cat)",
       "Bash(powerenv/Scripts/python _gui3.py)",
-      "Bash(rm -f _gui3.py)"
+      "Bash(rm -f _gui3.py)",
+      "Bash(powerenv/Scripts/python.exe -m unittest tests.test_device_panel_remove tests.test_history_lod -v)",
+      "Bash(sed -n '1345,1385p' powerenv/Lib/site-packages/pyqtgraph/graphicsItems/PlotDataItem.py)",
+      "Bash(sed -n '770,800p' powerenv/Lib/site-packages/pyqtgraph/graphicsItems/PlotCurveItem.py)",
+      "Bash(powerenv/Scripts/python.exe _scratch_bench.py)",
+      "Bash(powerenv/Scripts/python.exe _scratch_bench2.py)",
+      "Bash(powerenv/Scripts/python.exe _scratch_axis.py)"
     ]
   }
 }

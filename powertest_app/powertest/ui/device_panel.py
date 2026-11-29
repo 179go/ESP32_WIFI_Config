@@ -111,13 +111,20 @@ class DevicePanel(QGroupBox):
         # 先移除已从仓库删除的设备，再按新行号重建映射。
         current_ids = {state.device_id for state in devices}
         removed_ids = set(self._rows) - current_ids
-        for device_id in removed_ids:
-            self.table.removeRow(self._rows.pop(device_id))
         if removed_ids:
-            self._rows.clear()
-            for row in range(self.table.rowCount()):
+            # 按行绑定的 device_id 逐行剔除：连续 removeRow 会让后续行号前移，
+            # 用旧行号继续删会误删其他设备，导致被删设备残留在列表里。
+            # 这里顺带按剩余行重建映射，不依赖删除前的行号。
+            kept_rows: dict[str, int] = {}
+            row = 0
+            while row < self.table.rowCount():
                 bound_id = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                self._rows[bound_id] = row
+                if bound_id in removed_ids:
+                    self.table.removeRow(row)
+                    continue
+                kept_rows[bound_id] = row
+                row += 1
+            self._rows = kept_rows
             if self._selected_device_id in removed_ids:
                 self._selected_device_id = None
 

@@ -54,6 +54,9 @@ class HistorySource:
     window_end: float | None = None
     window_budget: int = 0
     window_generation: int = 0
+    # 该窗口是否是源库全分辨率（未做包络降采样）。不能用“点数 < 预算”推断：
+    # 降采样输出点数也可能略少于预算，会把粗糙窗口误判成全分辨率而拒绝重查。
+    window_full: bool = False
     last_view: tuple[float, float, int] | None = None
     pending_key: tuple[float, float, int] | None = None
 
@@ -116,7 +119,7 @@ def plan_display(source: HistorySource, x0: float, x1: float,
         density = count * span / win_span if win_span > 0 else 0.0
         reuse = source.window_budget == budget and (
             # 窗口本来就没被降采样：已是该区间的全分辨率，再查也拿不到更多点。
-            count < budget
+            source.window_full
             # 已加载窗口仍足够密，且没有放大到远小于窗口跨度。
             or (density >= 0.5 * budget and span >= REDETAIL_FRAC * win_span)
         )
@@ -174,6 +177,8 @@ class HistoryLodEngine(QObject):
         super().__init__()
         self._sources: dict[str, HistorySource] = {}
         self._synchronous = synchronous
+        # 单查询线程：窗口回查的逐行聚合是 Python 级、受 GIL 限制，实测多线程
+        # 并行反而更慢（30 台约 0.26s 串行 vs 0.93s 四线程），故保持串行。
         self._thread: QThread | None = None
         self._worker: _QueryWorker | None = None
         self._lock = threading.Lock()
@@ -193,18 +198,31 @@ class HistoryLodEngine(QObject):
     def remove(self, internal_id: str) -> None:
         self._sources.pop(internal_id, None)
         with self._lock:
-            self._max_req.pop(internal_id, None)
+            # 抬高代次而不是删除条目：让在途查询立刻 cancel，避免白白读完才释放。
+            self._seq += 1
+            self._max_req[internal_id] = self._seq
 
     def clear(self) -> None:
+        internal_ids = set(self._sources) | set(self._max_req)
         self._sources.clear()
         with self._lock:
-            self._max_req.clear()
+            for internal_id in internal_ids:
+                self._seq += 1
+                self._max_req[internal_id] = self._seq
 
     def overview(self, internal_id: str) -> tuple[np.ndarray, np.ndarray] | None:
         source = self._sources.get(internal_id)
         if source is None:
             return None
         return source.overview_x, source.overview_y
+
+    def current_plan(self, internal_id: str) -> DisplayPlan | None:
+        """按该源最后一次请求的视图重新规划应显示数据（纯计算，不触发查询）。"""
+        source = self._sources.get(internal_id)
+        if source is None or source.last_view is None:
+            return None
+        x0, x1, budget = source.last_view
+        return plan_display(source, x0, x1, budget)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -279,11 +297,14 @@ class HistoryLodEngine(QObject):
             )
         except Exception:
             _LOG.exception("历史窗口查询失败: %s", internal_id)
-            return None
+            return (req_id, internal_id, None, None, q0, q1, budget, True)
         history = samples.get(source.source_device_id)
         if history is None:
-            return None
-        return (req_id, internal_id, history.x, history.y, q0, q1, budget)
+            # 无数据/已取消也要回传请求参数：否则 pending_key 会永久滞留该视图，
+            # 之后同一视图再放大也不会重新提交查询。
+            return (req_id, internal_id, None, None, q0, q1, budget, True)
+        return (req_id, internal_id, history.x, history.y,
+                q0, q1, budget, history.decimated)
 
     def _on_query_done(self, payload: object) -> None:
         self._finish(payload, emit=True)
@@ -291,7 +312,7 @@ class HistoryLodEngine(QObject):
     def _finish(self, payload: object, emit: bool) -> None:
         if payload is None:
             return
-        req_id, internal_id, x, y, q0, q1, budget = payload
+        req_id, internal_id, x, y, q0, q1, budget, decimated = payload
         source = self._sources.get(internal_id)
         if source is None:
             return
@@ -300,12 +321,16 @@ class HistoryLodEngine(QObject):
                 return  # 过期结果：更新的请求已取代本次查询
         if source.pending_key == (q0, q1, budget):
             source.pending_key = None
+        if x is None:
+            # 查询失败/取消/无数据：保持原窗口，但已释放该视图的待提交标记。
+            return
         source.window_x = x
         source.window_y = y
         source.window_start = q0
         source.window_end = q1
         source.window_budget = budget
         source.window_generation = req_id
+        source.window_full = not decimated
         if not emit or source.last_view is None:
             return
         x0, x1, view_budget = source.last_view
