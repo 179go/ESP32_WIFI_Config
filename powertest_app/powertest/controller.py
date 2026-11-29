@@ -162,22 +162,29 @@ class AppController(QObject):
                 _LOG.exception("保存设备别名失败")
         self.devices_changed.emit()
 
-    def import_history(self, samples: dict[str, list[PowerSample]],
-                       aliases: dict[str, str]) -> int:
+    def import_history(self, samples: dict, aliases: dict[str, str]) -> int:
         """把历史库样本加入独立设备曲线，返回导入样本总数。
 
         本路径不调用 _record_sample，因此不会把旧数据重复写回当前数据库。
+        samples 的值是 HistorySamples（已按峰值包络降采样到有界长度）。
         """
         total = 0
-        for device_id, device_samples in samples.items():
-            if not device_samples:
+        decimated = 0
+        for device_id, history in samples.items():
+            if len(history.x) == 0:
                 continue
             self.device_store.import_history_device(
-                device_id, aliases.get(device_id), device_samples
+                device_id, aliases.get(device_id),
+                history.x, history.y, history.last,
             )
-            total += len(device_samples)
+            total += history.total_rows
+            if history.decimated:
+                decimated += 1
         self.devices_changed.emit()
-        self.log_message.emit(f"已导入 {total:,} 条历史样本")
+        note = f"已导入 {total:,} 条历史样本"
+        if decimated:
+            note += f"（{decimated} 台设备按峰值包络降采样以控制内存）"
+        self.log_message.emit(note)
         return total
 
     def add_devices(self, device_ids: list[str]) -> None:

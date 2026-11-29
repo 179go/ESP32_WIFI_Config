@@ -274,10 +274,13 @@ class PowerChart(QGroupBox):
             x_data, y_data = self._original_curve_data(curve)
             if x_data is None or y_data is None or len(x_data) == 0:
                 continue
-            mask = (x_data >= x_range[0]) & (x_data <= x_range[1])
-            if not np.any(mask):
+            # 用 searchsorted 定位可见子区间，避免对整段原始数据做布尔 mask
+            # （历史导入后点数可达数万，全量 mask 是 O(N) 且拖拽时反复触发）。
+            lo = int(np.searchsorted(x_data, x_range[0], side="left"))
+            hi = int(np.searchsorted(x_data, x_range[1], side="right"))
+            if hi <= lo:
                 continue
-            visible_y = y_data[mask]
+            visible_y = y_data[lo:hi]
             minimum = min(minimum, float(np.min(visible_y)))
             maximum = max(maximum, float(np.max(visible_y)))
 

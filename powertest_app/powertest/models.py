@@ -81,6 +81,21 @@ class SampleBuffer:
         """返回可直接喂给 setData 的连续视图（零拷贝）。"""
         return self._x[:self._n], self._y[:self._n]
 
+    @classmethod
+    def from_arrays(cls, x: np.ndarray, y: np.ndarray) -> "SampleBuffer":
+        """用已有的时间/功率数组一次性填充（历史导入用，避免逐条 append）。
+
+        历史缓冲建成后不再追加（实时样本走另一套 device_id），因此容量直接取
+        实际长度，无需为后续追加预留空间。
+        """
+        n = int(len(x))
+        buffer = cls(capacity=max(1, n))
+        if n:
+            buffer._x[:n] = x
+            buffer._y[:n] = y
+            buffer._n = n
+        return buffer
+
     def reset(self) -> None:
         """丢弃全部采样；不清内存，仅把长度归零，后续 append 从头复用缓冲。"""
         self._n = 0

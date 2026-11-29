@@ -242,8 +242,8 @@ def command_loop(devices: list[SimulatedDevice], stop_all: threading.Event) -> N
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PowerTest 随机时序多设备 MQTT 模拟器")
-    parser.add_argument("--host", default=os.getenv("MQTT_HOST", "10.16.7.14"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_PORT", "1884")))
+    parser.add_argument("--host", default=os.getenv("MQTT_HOST", "192.168.0.112"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_PORT", "1883")))
     parser.add_argument("--username", default=os.getenv("MQTT_USERNAME", "LCH"))
     parser.add_argument("--password", default=os.getenv("MQTT_PASSWORD", ""))
     parser.add_argument("--count", type=int, default=30, help="模拟设备数量，默认 30")

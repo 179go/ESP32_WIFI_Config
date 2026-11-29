@@ -119,12 +119,16 @@ class DeviceStore:
         self,
         source_device_id: str,
         alias: Optional[str],
-        samples: list[PowerSample],
+        x,
+        y,
+        last: Optional[PowerSample],
     ) -> DeviceState:
         """创建或替换一条独立的历史设备曲线。
 
         内部键使用 history:: 前缀，确保与正在采集的同名设备完全分离。
         历史样本不调用 apply_sample，不修改在线状态，也不会被记录器再次写库。
+        x/y 已由 HistoryDatabaseReader 降采样到有界长度并预分配为 numpy 数组，
+        这里直接一次性填充缓冲，不再逐条 append。
         """
         internal_id = f"history::{source_device_id}"
         state, _ = self._ensure(internal_id)
@@ -134,11 +138,8 @@ class DeviceStore:
         state.online = None
         state.added = True
         state.visible = True
-        # 历史导入按实际行数分配容量，避免默认 7200 点把所选时间段截断。
-        state.points = SampleBuffer(capacity=max(7200, len(samples)))
-        for sample in samples:
-            state.points.append(sample.timestamp, sample.power_w)
-        state.latest = samples[-1] if samples else None
+        state.points = SampleBuffer.from_arrays(x, y)
+        state.latest = last
         state.sample_revision += 1
         return state
 
