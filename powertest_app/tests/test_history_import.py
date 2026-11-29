@@ -37,6 +37,8 @@ class HistoryImportTests(unittest.TestCase):
             self.assertFalse(samples.decimated)
             self.assertEqual(samples.total_rows, 2)
             self.assertEqual(samples.last.power_w, 30.0)
+            self.assertEqual(samples.first_time, 200.0)
+            self.assertEqual(samples.last_time, 300.0)
 
             store = DeviceStore()
             store.apply_status(DeviceStatus("PWR-001", True))
@@ -74,6 +76,8 @@ class HistoryImportTests(unittest.TestCase):
             )["D"]
             self.assertTrue(samples.decimated)
             self.assertEqual(samples.total_rows, 100)
+            self.assertEqual(samples.first_time, 1000.0)
+            self.assertEqual(samples.last_time, 1099.0)
             # 输出点数被压到上限附近，而不是 100。
             self.assertLessEqual(len(samples.x), 10)
             self.assertEqual(len(samples.x), len(samples.y))

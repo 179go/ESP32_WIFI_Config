@@ -13,16 +13,21 @@ from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QGroupBox, QToolTip, QVBoxLayout
 
+from ..history_lod import budget_for_width
 from ..models import DeviceState
 from ..theme import BORDER, SURFACE, TEXT_MUTED, TEXT_PRIMARY, device_color
 
 
 class PowerChart(QGroupBox):
     """实时多设备曲线、独立 X/Y 操作、最新点跟随和数据点吸附。"""
+
+    # 暂停态下用户缩放/平移后（防抖结束）请求历史窗口回查：
+    # [(internal_id, x0, x1, budget_points)]
+    history_view_changed = Signal(object)
 
     def __init__(self) -> None:
         super().__init__("功率曲线 (W)")
@@ -70,6 +75,12 @@ class PowerChart(QGroupBox):
         self._mouse_proxy = pg.SignalProxy(
             self.chart.scene().sigMouseMoved, rateLimit=40, slot=self._mouse_moved
         )
+
+        # 历史 LOD 回查防抖：缩放结束后才发一次请求，避免拖拽过程中反复查库。
+        self._view_debounce = QTimer(self)
+        self._view_debounce.setSingleShot(True)
+        self._view_debounce.setInterval(180)
+        self._view_debounce.timeout.connect(self._emit_history_view)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.chart, 1)
@@ -126,7 +137,45 @@ class PowerChart(QGroupBox):
         self._y_user_zoomed = False
 
     def shutdown(self) -> None:
+        self._view_debounce.stop()
         self._hide_hover()
+
+    def apply_history_data(self, devices: tuple[DeviceState, ...], ids) -> None:
+        """只重绘指定历史设备，刷新其他曲线元信息，绝不移动视口。
+
+        不走 update_devices：那会让暂停中的实时曲线重新渲染/跟随。此处按 id
+        定向 setData，随后仅在用户未手动缩放 Y 时重新适配可见 Y 范围。
+        """
+        self.refresh(devices, fit_y=False, render_samples=False)
+        wanted = set(ids)
+        for state in devices:
+            if state.device_id not in wanted:
+                continue
+            curve = self._curves.get(state.device_id)
+            if curve is None:
+                continue
+            x_values, y_values = state.points.arrays()
+            curve.setData(x=x_values, y=y_values)
+            self._rendered_revisions[state.device_id] = state.sample_revision
+        if not self._y_user_zoomed:
+            self._fit_y_to_visible_data()
+
+    def _emit_history_view(self) -> None:
+        """防抖到期：把当前 X 视窗与像素预算发给控制器做历史回查。"""
+        if self._running:
+            return
+        x_range = self.chart.getPlotItem().getViewBox().viewRange()[0]
+        x0, x1 = float(x_range[0]), float(x_range[1])
+        if not (math.isfinite(x0) and math.isfinite(x1)) or x1 <= x0:
+            return
+        budget = budget_for_width(self.chart.getPlotItem().getViewBox().width())
+        requests = [
+            (state.device_id, x0, x1, budget)
+            for state in self._devices
+            if state.is_history and state.visible
+        ]
+        if requests:
+            self.history_view_changed.emit(requests)
 
     def update_devices(self, devices: tuple[DeviceState, ...]) -> None:
         """MQTT 数据入口：运行中立即追加新增样本，不等待周期定时器。"""
@@ -298,6 +347,7 @@ class PowerChart(QGroupBox):
     def _on_user_zoom(self, *_args) -> None:
         """缩放事件只记录新 xSpan 和 Y 自定义状态，不固定旧的 X 视窗位置。"""
         x_range, y_range = self.chart.getPlotItem().getViewBox().viewRange()
+        x_changed = True
         if self._last_range is not None:
             old_x, old_y = self._last_range
             x_changed = any(
@@ -315,6 +365,9 @@ class PowerChart(QGroupBox):
             if y_changed:
                 self._y_user_zoomed = True
         self._remember_range()
+        # 仅 X 视窗变化才需要重新选层；运行态保持概览，避免与实时跟随冲突。
+        if x_changed and not self._running:
+            self._view_debounce.start()
 
     def _mouse_moved(self, event) -> None:
         """只吸附屏幕坐标附近的真实数据点，空白区域不显示信息。"""

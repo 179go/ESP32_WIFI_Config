@@ -100,6 +100,9 @@ class MainWindow(QMainWindow):
         self.controller.connection_changed.connect(self._connection_changed)
         self.controller.devices_changed.connect(self._mark_dirty)
         self.controller.log_message.connect(self._show_log)
+        # 历史 LOD：暂停态缩放 → 回查窗口；查询/换挡完成 → 定向重绘历史曲线。
+        self.chart.history_view_changed.connect(self.controller.handle_history_view)
+        self.controller.history_display_changed.connect(self._on_history_display_changed)
 
         # 单次定时器只在有消息时启动，没有新数据就完全不做表格/曲线数据刷新。
         self.refresh_timer = QTimer(self)
@@ -164,12 +167,18 @@ class MainWindow(QMainWindow):
 
     def _on_history_import(self, payload: dict) -> None:
         """历史样本只进入独立历史设备，不回写数据库，也不覆盖同名实时设备。"""
-        total = self.controller.import_history(payload["samples"], payload["aliases"])
+        total = self.controller.import_history(
+            payload["samples"], payload["aliases"], payload["db_path"]
+        )
         devices = self.controller.device_store.devices
         self.device_panel.refresh(devices)
         self.chart.update_devices(devices)
         self.chart.show_all_data()
         self.statusBar().showMessage(f"历史数据导入完成，共 {total:,} 条", 5000)
+
+    def _on_history_display_changed(self, ids: list) -> None:
+        """历史曲线数据已换挡：只重绘指定设备，不移动视口、不唤醒实时曲线。"""
+        self.chart.apply_history_data(self.controller.device_store.devices, ids)
 
     def _show_transfer_dialog(self) -> None:
         """用户主动转移数据（不暂停监控，后台安全操作）。
@@ -237,6 +246,9 @@ class MainWindow(QMainWindow):
     def _toggle_curve_running(self) -> None:
         """切换曲线运行状态，按钮文字始终表示下一步可执行的操作。"""
         running = not self.chart.running
+        if running:
+            # 进入运行时把历史设备恢复到概览，避免已换挡的窗口数据被跟随逻辑带走。
+            self.controller.restore_history_overviews()
         self.chart.set_running(running)
         self.run_button.setText("停止" if running else "开始")
         set_button_action(self.run_button, "danger" if running else "success")

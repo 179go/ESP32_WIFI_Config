@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
+from ..history_lod import OVERVIEW_POINTS
 from ..paths import default_db_path
 from ..persistence.history_reader import HistoryDatabaseReader, HistoryDeviceInfo
 
@@ -33,10 +34,16 @@ class _ImportWorker(QObject):
 
     def run(self) -> None:
         try:
+            # 只读概览：内存与源库行数无关；放大细节由 HistoryLodEngine 按需回查。
             samples = HistoryDatabaseReader(self._path).read_samples(
-                self._device_ids, self._start, self._end
+                self._device_ids, self._start, self._end,
+                max_points=OVERVIEW_POINTS,
             )
-            self.finished.emit(True, {"samples": samples, "aliases": self._aliases})
+            self.finished.emit(True, {
+                "samples": samples,
+                "aliases": self._aliases,
+                "db_path": str(self._path),
+            })
         except Exception as exc:
             self.finished.emit(False, str(exc))
 

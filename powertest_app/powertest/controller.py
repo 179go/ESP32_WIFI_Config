@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Iterable
 
 from PySide6.QtCore import QObject, Signal
 
 from .config_store import ConfigStore, normalize_topics
 from .device_store import DeviceStore
-from .models import BrokerConfig, DeviceStatus, PowerSample
+from .history_lod import DisplayPlan, HistoryLodEngine, HistorySource
+from .models import BrokerConfig, DeviceStatus, PowerSample, SampleBuffer
 from .mqtt_service import MqttService
 from .persistence.recorder import SqliteSampleRecorder
 from .protocol import PayloadError, route_message
@@ -29,13 +31,14 @@ class AppController(QObject):
     devices_changed = Signal()              # 设备列表、状态或样本发生变化
     subscriptions_changed = Signal()        # 订阅列表已经保存并提交
     log_message = Signal(str)               # 面向用户的简短运行提示
+    history_display_changed = Signal(list)  # 需重绘曲线的历史设备 internal_id 列表
 
     def __init__(
         self,
         config_store: ConfigStore | None = None,
         recorder: SqliteSampleRecorder | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__() #`AppController` 继承自 `QObject`，这里先初始化 Qt 对象基础设施，使其后续能够发射和接收 Qt 信号。
         # 可在测试中注入临时 ConfigStore；正常启动使用用户级配置路径。
         self.config_store = config_store or ConfigStore()
         self.broker_config, self._topics = self.config_store.load()
@@ -54,6 +57,12 @@ class AppController(QObject):
             except Exception:
                 _LOG.exception("读取已保存的设备别名失败")
         self.mqtt = MqttService()
+
+        # 历史曲线分层加载：内存只放概览，放大时异步回查源库窗口。
+        self.history_lod = HistoryLodEngine()
+        self.history_lod.updated.connect(self._on_history_updated)
+        # internal_id → 当前已显示数据的去重键（概览或窗口代次），避免重复 setData。
+        self._history_key: dict[str, tuple] = {}
 
         # MqttService 的信号源于 paho 网络线程；Qt 根据对象线程归属把槽调用
         # 排队到主线程，因此下面的设备仓库更新不需要网络锁。
@@ -162,21 +171,34 @@ class AppController(QObject):
                 _LOG.exception("保存设备别名失败")
         self.devices_changed.emit()
 
-    def import_history(self, samples: dict, aliases: dict[str, str]) -> int:
-        """把历史库样本加入独立设备曲线，返回导入样本总数。
+    def import_history(self, samples: dict, aliases: dict[str, str],
+                       db_path: str | Path) -> int:
+        """把历史库概览数据加入独立设备曲线，返回导入的真实样本总数。
 
         本路径不调用 _record_sample，因此不会把旧数据重复写回当前数据库。
-        samples 的值是 HistorySamples（已按峰值包络降采样到有界长度）。
+        samples 的值是 HistorySamples（这里只含 ≤ OVERVIEW_POINTS 点的概览）；
+        每台设备同时登记到 history_lod，供放大时按需回查源库窗口。
         """
+        path = Path(db_path)
         total = 0
         decimated = 0
         for device_id, history in samples.items():
             if len(history.x) == 0:
                 continue
-            self.device_store.import_history_device(
+            state = self.device_store.import_history_device(
                 device_id, aliases.get(device_id),
                 history.x, history.y, history.last,
             )
+            self.history_lod.add_source(state.device_id, HistorySource(
+                db_path=path,
+                source_device_id=device_id,
+                full_start=float(history.first_time),
+                full_end=float(history.last_time),
+                total_rows=int(history.total_rows),
+                overview_x=history.x,
+                overview_y=history.y,
+            ))
+            self._history_key[state.device_id] = ("overview",)
             total += history.total_rows
             if history.decimated:
                 decimated += 1
@@ -187,6 +209,63 @@ class AppController(QObject):
         self.log_message.emit(note)
         return total
 
+    def handle_history_view(self, requests: list) -> None:
+        """视图变化（暂停态防抖后）→ 规划并应用概览/窗口数据。
+
+        requests 为 [(internal_id, x0, x1, budget)]；仅在有设备数据实际变化时
+        发一次 history_display_changed，由曲线按 id 定向重绘。
+        """
+        changed: list[str] = []
+        for internal_id, x0, x1, budget in requests:
+            plan = self.history_lod.resolve(
+                internal_id, float(x0), float(x1), int(budget)
+            )
+            if plan is None or self._history_key.get(internal_id) == plan.key:
+                continue
+            if self._apply_history_plan(internal_id, plan):
+                changed.append(internal_id)
+        if changed:
+            self.history_display_changed.emit(changed)
+
+    def _apply_history_plan(self, internal_id: str, plan: DisplayPlan) -> bool:
+        """把规划数据换入设备缓冲；返回是否真的改动了一台历史设备。"""
+        state = self.device_store.get(internal_id)
+        if state is None or not state.is_history:
+            return False
+        state.points = SampleBuffer.from_arrays(plan.x, plan.y)
+        state.sample_revision += 1
+        self._history_key[internal_id] = plan.key
+        return True
+
+    def _on_history_updated(self, internal_id: str, x, y, key) -> None:
+        """异步窗口查询完成：按代次键去重后换入缓冲并通知曲线重绘。"""
+        if self._history_key.get(internal_id) == key:
+            return
+        state = self.device_store.get(internal_id)
+        if state is None or not state.is_history:
+            return
+        state.points = SampleBuffer.from_arrays(x, y)
+        state.sample_revision += 1
+        self._history_key[internal_id] = key
+        self.history_display_changed.emit([internal_id])
+
+    def restore_history_overviews(self) -> None:
+        """恢复运行时：所有历史设备回到概览，避免窗口数据被实时跟随误用。"""
+        changed: list[str] = []
+        for state in self.device_store.devices:
+            if not state.is_history:
+                continue
+            overview = self.history_lod.overview(state.device_id)
+            if overview is None:
+                continue
+            x, y = overview
+            state.points = SampleBuffer.from_arrays(x, y)
+            state.sample_revision += 1
+            self._history_key[state.device_id] = ("overview",)
+            changed.append(state.device_id)
+        if changed:
+            self.history_display_changed.emit(changed)
+
     def add_devices(self, device_ids: list[str]) -> None:
         """把设备管理窗口选中的设备加入监控，支持误删后重新添加。"""
         count = self.device_store.add_devices(device_ids)
@@ -196,6 +275,10 @@ class AppController(QObject):
 
     def remove_devices(self, device_ids: list[str]) -> None:
         """一次删除多台实时或历史设备，只发送一次 UI 更新信号。"""
+        for device_id in device_ids:
+            # 历史设备的查询源与去重键一并移除，在途查询结果会被代次检查丢弃。
+            self.history_lod.remove(device_id)
+            self._history_key.pop(device_id, None)
         count = self.device_store.remove_many(device_ids)
         if count:
             self.devices_changed.emit()
@@ -207,6 +290,8 @@ class AppController(QObject):
 
     def clear_devices(self) -> None:
         """清空设备仓库，随后由 MainWindow 同步清空表格和曲线。"""
+        self.history_lod.clear()
+        self._history_key.clear()
         self.device_store.clear()
         self.devices_changed.emit()
 
@@ -258,7 +343,8 @@ class AppController(QObject):
             _LOG.exception("写入持久化记录器失败")
 
     def shutdown(self) -> None:
-        """主窗口关闭时释放 MQTT 网络线程与数据库写入线程。"""
+        """主窗口关闭时释放 MQTT 网络线程、历史查询线程与数据库写入线程。"""
+        self.history_lod.shutdown()
         self.mqtt.shutdown()
         if self.recorder is not None:
             self.recorder.close()
