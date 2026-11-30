@@ -15,7 +15,10 @@
  *   CLKI 直接接地,芯片使用内部振荡器。
  *
  * 【SPI 参数】
- *   - 模式 0(SCLK 空闲低,上升沿采样),HLW8112 手册图 30/31;
+ *   - 模式 1(CPOL=0,CPHA=1),依据 HLW8112 手册图 30/31:
+ *       主机在 SCLK 上升沿更新 MOSI,HLW8112 在下降沿采样;
+ *       HLW8112 在上升沿更新 SDO,主机在下降沿采样。
+ *     注意:这里不是 mode 0,写错会导致读写数据整体错位。
  *   - 时钟 500 kHz:手册给出 SPI 最大时钟约 MCLK/4 ≈ 894 kHz,
  *     500 kHz 留足余量,后续可按实测提高;
  *   - 字节序:高位在前(ESP-IDF SPI 默认);
@@ -41,7 +44,7 @@ extern "C" {
 #define SPI_BUS_CS_GPIO     25   /* HLW8112 SCSN(非默认 VSPI CS=GPIO5) */
 
 #define SPI_BUS_CLOCK_HZ    500000   /* 500 kHz,手册上限约 894 kHz */
-#define SPI_BUS_MODE        0        /* CPOL=0, CPHA=0 */
+#define SPI_BUS_MODE        1        /* CPOL=0, CPHA=1(手册:上升沿写、下降沿读) */
 #define SPI_BUS_MAX_TRANSFER 64      /* 单次传输最大字节数 */
 
 /**

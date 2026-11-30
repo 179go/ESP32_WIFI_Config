@@ -4,7 +4,7 @@
  * ============================================================================
  *
  * 【硬件连接(功率检测 demo 板原理图)】
- *   SPI(由 spi_bus 初始化):
+ *   SPI(由 spi_bus 初始化,mode 1:CPOL=0、CPHA=1):
  *     SCLK = GPIO18, MOSI = GPIO23, MISO = GPIO19, CS = GPIO25
  *   HLW8112:
  *     - VDD = 3.3V, VREF 外接 100nF;
