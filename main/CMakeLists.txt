@@ -7,6 +7,7 @@ idf_component_register(
         "network/net_check.c"
         "network/time_service.c"
         "portal/web_portal.c"
+        "power/hlw8112.c"
         "power/power_monitor.c"
         "spi/spi_bus.c"
         "uart/uart_bus.c"

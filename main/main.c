@@ -15,6 +15,7 @@
  *   hello_world_main.c(本文件)  ── 只做"初始化编排",不含业务细节
  *        ├── uart_bus    RS485 总线:UART2 收发与方向控制
  *        ├── spi_bus     HLW8112 计量芯片 SPI 总线
+ *        ├── hlw8112     HLW8112 寄存器/功率读取驱动
  *        ├── wifi_mgr    WiFi 管理:AP/STA/NAPT/历史/状态机
  *        └── web_portal  配网页:HTTP 接口(页面在 storage/index.html)
  *
@@ -26,7 +27,7 @@
  *   app_main:
  *     1. 初始化 RS485 总线 UART2(失败即停机);
  *     2. 初始化 NVS(保存历史 WiFi 的存储);
- *     3. 初始化设备配置、HLW8112 SPI 总线并启动采样任务;
+ *     3. 初始化设备配置、HLW8112 SPI 总线/芯片并启动采样任务;
  *     4. 挂载 SPIFFS(配网页面的文件系统);
  *     5. 初始化 WiFi(AP+STA+NAPT+历史自动连接);
  *     6. 初始化 SNTP、MQTT 并启动 HTTP 配网门户;
@@ -48,6 +49,7 @@
 #include "device_config.h"       /* 设备身份、MQTT 与上下限配置 */
 #include "time_service.h"        /* SNTP 与采样时间 */
 #include "power_monitor.h"       /* 独立功率采样任务 */
+#include "hlw8112.h"             /* HLW8112 计量芯片驱动 */
 #include "mqtt_service.h"        /* MQTT 最新样本上报 */
 
 static const char *TAG = "main";   /* 本文件日志标签 */
@@ -109,11 +111,17 @@ void app_main(void)
         ESP_ERROR_CHECK(err);                 /* 其他错误直接致命 */
     }
 
-    /* ================= 3. 设备配置、HLW8112 SPI 与独立采样 ================= */
-    /* SPI 总线先于采样任务初始化:后续 HLW8112 驱动直接复用该总线。
-     * 采样任务不等待 Wi-Fi/MQTT;当前为软件模拟源,后续只替换采样来源 */
+    /* ================= 3. 设备配置、HLW8112 与独立采样 ================= */
+    /* 顺序:SPI 总线 → HLW8112 初始化 → 采样任务。
+     * 芯片初始化失败不致命:配网门户和 MQTT 仍可工作,
+     * 采样任务会持续报读失败,便于现场判断是接线还是芯片问题。 */
     ESP_ERROR_CHECK(device_config_init());
     ESP_ERROR_CHECK(spi_bus_init());
+    esp_err_t hlw_err = hlw8112_init();
+    if (hlw_err != ESP_OK) {
+        ESP_LOGW(TAG, "HLW8112 init failed: %s (portal/MQTT continue)",
+                 esp_err_to_name(hlw_err));
+    }
     ESP_ERROR_CHECK(power_monitor_start());
 
     /* ================= 4. SPIFFS(配网页面) ================= */
@@ -148,6 +156,7 @@ void app_main(void)
            " AP : %s (http://192.168.4.1)\n"
            " BUS: RS485 UART2 GPIO17(TX)/GPIO16(RX), DIR GPIO33 @115200\n"
            " SPI: HLW8112 SCLK18/MOSI23/MISO19/CS25 @500kHz\n"
+           " PWR: HLW8112 A+B channels, PGA A/B=8, U=1\n"
            "========================================\n\n",
            wifi_mgr_ap_ssid_get());
 
