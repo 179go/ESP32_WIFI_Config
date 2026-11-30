@@ -5,14 +5,16 @@
  *
  * 【程序职责全景】
  *   本程序是一台"配网门户"设备,启动后提供:
- *   1. 业务串口 UART1(排针 GPIO4/5):接收外部消息并回显;
+ *   1. RS485 半双工总线 UART2(TX GPIO17/RX GPIO16, DIR GPIO33):
+ *      接收帧入队,供后续 Modbus 协议层使用;
  *   2. WiFi 热点(ESP32-Setup,永远在线):手机连上热点即进入配网页;
  *   3. 配网页面:扫描 WiFi / 输密码连接 / 历史一键重连 / 显示当前网络;
  *   4. NAPT 网络共享:连接热点的手机可借 ESP 上网。
  *
  * 【分层结构(工程化)】
  *   hello_world_main.c(本文件)  ── 只做"初始化编排",不含业务细节
- *        ├── uart_bus    业务串口:收/发/回显
+ *        ├── uart_bus    RS485 总线:UART2 收发与方向控制
+ *        ├── spi_bus     HLW8112 计量芯片 SPI 总线
  *        ├── wifi_mgr    WiFi 管理:AP/STA/NAPT/历史/状态机
  *        └── web_portal  配网页:HTTP 接口(页面在 storage/index.html)
  *
@@ -22,13 +24,14 @@
  *
  * 【启动流程】
  *   app_main:
- *     1. 初始化 UART1 业务串口(失败即停机);
+ *     1. 初始化 RS485 总线 UART2(失败即停机);
  *     2. 初始化 NVS(保存历史 WiFi 的存储);
- *     3. 挂载 SPIFFS(配网页面的文件系统);
- *     4. 初始化 WiFi(AP+STA+NAPT+历史自动连接);
- *     5. 启动 HTTP 配网门户;
- *     6. 启动外网连通性巡检(每 30 秒 printf 一次结果);
- *     7. 打印启动横幅(printf 展示)。
+ *     3. 初始化设备配置、HLW8112 SPI 总线并启动采样任务;
+ *     4. 挂载 SPIFFS(配网页面的文件系统);
+ *     5. 初始化 WiFi(AP+STA+NAPT+历史自动连接);
+ *     6. 初始化 SNTP、MQTT 并启动 HTTP 配网门户;
+ *     7. 启动外网连通性巡检(每 30 秒 printf 一次结果);
+ *     8. 打印启动横幅(printf 展示)。
  */
 
 #include <stdio.h>               /* printf:启动横幅等纯内容输出 */
@@ -37,7 +40,8 @@
 #include "esp_log.h"             /* 日志宏 */
 #include "esp_spiffs.h"          /* SPIFFS 文件系统(存放配网页) */
 #include "nvs_flash.h"           /* NVS 初始化(存放历史 WiFi) */
-#include "uart_bus.h"            /* 业务串口模块 */
+#include "uart_bus.h"            /* RS485 总线模块 */
+#include "spi_bus.h"             /* HLW8112 SPI 总线 */
 #include "wifi_mgr.h"            /* WiFi 管理模块 */
 #include "web_portal.h"          /* 配网门户模块 */
 #include "net_check.h"           /* 外网连通性巡检模块 */
@@ -82,9 +86,10 @@ void app_main(void)
     // 只把 "wifi" 标签的日志级别提升到 WARN，抑制其 Info 输出
     esp_log_level_set("wifi", ESP_LOG_WARN);
 
-    /* ================= 1. 业务串口 ================= */
-    /* UART1(排针 J1:Pin3=GPIO4(TX), Pin4=GPIO5(RX)):接收外部消息并回显。
-     * 该模块独立于配网业务,放在最前面,后续模块失败也能串口报错 */
+    /* ================= 1. RS485 半双工总线 ================= */
+    /* UART2:TX=GPIO17、RX=GPIO16、DIR=GPIO33(对应原理图隔离 RS485)。
+     * 默认 R34/R35/R56 不焊时总线未接通,但外设初始化本身仍可正常完成。
+     * 该模块独立于配网业务,放在最前面,后续模块失败也能通过日志报错 */
     ESP_ERROR_CHECK(uart_bus_init()); // 串口初始化函数返回类型必须是 esp_err_t，如果错误会打印信息，然后esp重启
 
     /* ================= 2. NVS 存储 ================= */
@@ -104,9 +109,11 @@ void app_main(void)
         ESP_ERROR_CHECK(err);                 /* 其他错误直接致命 */
     }
 
-    /* ================= 3. 设备配置与独立采样 ================= */
-    /* 采样任务不等待 Wi-Fi/MQTT;当前为软件模拟源,后续只替换采样来源 */
+    /* ================= 3. 设备配置、HLW8112 SPI 与独立采样 ================= */
+    /* SPI 总线先于采样任务初始化:后续 HLW8112 驱动直接复用该总线。
+     * 采样任务不等待 Wi-Fi/MQTT;当前为软件模拟源,后续只替换采样来源 */
     ESP_ERROR_CHECK(device_config_init());
+    ESP_ERROR_CHECK(spi_bus_init());
     ESP_ERROR_CHECK(power_monitor_start());
 
     /* ================= 4. SPIFFS(配网页面) ================= */
@@ -131,14 +138,16 @@ void app_main(void)
 
     /* ================= 8. 启动横幅 ================= */
     /* 纯内容输出,无 TAG/级别/时间戳,用 printf 而非 ESP_LOG。
-     * console 走 UART0(板载 CH343P),经典 ESP32 没有 USB-Serial-JTAG 通道 */
+     * console 走 UART0(GPIO1/GPIO3,经 H1 排针外接 USB-TTL);
+     * 经典 ESP32 没有 USB-Serial-JTAG 通道,烧录/日志都走这一路 */
     ESP_LOGI(TAG, "setup portal ready at http://192.168.4.1");
 
     printf("\n"
            "========================================\n"
            " ESP32 Wi-Fi Setup Portal\n"
            " AP : %s (http://192.168.4.1)\n"
-           " BUS: UART1 GPIO4(TX)/GPIO5(RX) @115200\n"
+           " BUS: RS485 UART2 GPIO17(TX)/GPIO16(RX), DIR GPIO33 @115200\n"
+           " SPI: HLW8112 SCLK18/MOSI23/MISO19/CS25 @500kHz\n"
            "========================================\n\n",
            wifi_mgr_ap_ssid_get());
 

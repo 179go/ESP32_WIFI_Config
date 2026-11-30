@@ -8,6 +8,7 @@ idf_component_register(
         "network/time_service.c"
         "portal/web_portal.c"
         "power/power_monitor.c"
+        "spi/spi_bus.c"
         "uart/uart_bus.c"
     PRIV_REQUIRES
         nvs_flash
@@ -17,6 +18,7 @@ idf_component_register(
         esp_http_server
         spiffs
         esp_driver_uart
+        esp_driver_spi
         esp_timer
         json
         lwip
@@ -28,6 +30,7 @@ idf_component_register(
         "network"
         "portal"
         "power"
+        "spi"
         "uart"
 )
 

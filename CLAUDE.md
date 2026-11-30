@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ESP32 firmware for the ESP32-WROOM-32E-N4 (classic ESP32, 4 MB flash, no PSRAM), built with ESP-IDF 5.4.1. The device keeps an open setup AP (`ESP32-Setup-<12-digit MAC>`) online while its STA interface connects to a user's router. A browser portal configures personal or WPA2/WPA3-Enterprise Wi-Fi, and NAPT can share the STA connection with AP clients.
 
-The real entry point is `main/main.c`; much of `README.md` is still the inherited Hello World template. Console output uses UART0 at 115200 baud; the classic ESP32 has no native USB or USB Serial/JTAG console.
+The real entry point is `main/main.c`; much of `README.md` is still the inherited Hello World template. Console output uses UART0 at 115200 baud; the classic ESP32 has no native USB or USB Serial/JTAG console. On the current power-meter board, UART0 and JTAG are brought out on headers H1 (TXD0/RXD0/3V3/GND) and H2 (TDI/TCK/TMS/TDO/3V3/GND); there is no on-board USB-UART bridge.
 
 ## Build, flash, and monitor
 
@@ -21,7 +21,7 @@ idf.py menuconfig
 idf.py fullclean
 ```
 
-Replace `COMx` with the actual port. USB1/CH343P (UART0) is the only flashing and logging connection; the classic ESP32 has no native USB, so USB2 cannot enumerate a port.
+Replace `COMx` with the actual port. Flash and log through UART0 on header H1 with an external USB-TTL adapter; there is no on-board USB bridge, and H1 has no DTR/RTS auto-reset, so hold BOOT (GPIO0) and pulse EN to enter download mode when esptool cannot reset the board itself. JTAG is available on H2 (GPIO12–15); OpenOCD needs no app-side initialization. When the board is mains-powered, connect only GND/TX/RX from the adapter, not its 3V3 pin.
 
 `main/CMakeLists.txt` also builds a SPIFFS image from `storage/`, and `FLASH_IN_PROJECT` includes it in normal project flashing. Thus changing `storage/index.html` requires rebuilding and flashing, not just resetting the device.
 
@@ -37,9 +37,9 @@ Validation is currently hardware-based: connect to `ESP32-Setup-<12-digit MAC>`,
 
 `app_main()` performs initialization in dependency order:
 
-1. The UART1 echo module (`uart_bus_init`).
+1. The RS485 bus module (`uart_bus_init`), UART2.
 2. NVS, including erase/reinitialize recovery for incompatible or full NVS pages.
-3. Device configuration and the periodic power-sampling task.
+3. Device configuration, the HLW8112 SPI bus (`spi_bus_init`), and the periodic power-sampling task.
 4. SPIFFS at `/storage`, backed by the `storage` partition.
 5. Wi-Fi AP+STA, saved-history loading, automatic connection, and NAPT.
 6. Time service, MQTT reporting, and the HTTP portal.
@@ -74,7 +74,9 @@ The browser in `storage/index.html` polls `/status` every 2.5 seconds and calls 
 
 `net_check.c` runs every 30 seconds and checks DNS resolution plus a nonblocking TCP connection to `www.baidu.com:80`; it does not use ICMP ping.
 
-`uart_bus` implements UART1 receive/echo through the ESP-IDF driver event queue, using idle-timeout `UART_DATA` events to delimit frames. Its configuration is centralized in `uart_bus.h`: 115200 8N1, TX GPIO4, RX GPIO5. Console logging remains on UART0.
+`uart_bus` implements the isolated RS485 bus on UART2 through the ESP-IDF driver event queue, using idle-timeout `UART_DATA` events to delimit frames. Its configuration is centralized in `uart_bus.h`: 115200 8N1, TX GPIO17, RX GPIO16, DIR GPIO33 driven by the UART hardware's RS485 half-duplex (RTS) mode. It no longer echoes frames; received frames are queued for a future Modbus layer (`uart_bus_receive`), and `uart_bus_send` blocks until the last bit has left the shift register. RS485 is physically disabled on the default assembly because R34/R35/R56 are not fitted (the schematic note says R57; the drawn DIR resistor is R56).
+
+`spi_bus` owns VSPI (SPI3) for the HLW8112: SCLK GPIO18, MOSI GPIO23, MISO GPIO19, CS GPIO25 (not the default VSPI CS GPIO5, because GPIO15 is JTAG TDO), mode 0 at 500 kHz. It exposes only `spi_bus_transfer`; register commands and calibration belong to the future HLW8112 driver. INT2 is on GPIO27 but not yet initialized. Console logging remains on UART0 (GPIO1/GPIO3).
 
 ## Configuration constraints
 
